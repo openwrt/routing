@@ -13,9 +13,35 @@ log_once() {
 	logger -t vis -p "daemon.$1" "$2"
 }
 
+# Sets device to the device with this name, or to the device of the network
+# with this name if there is no such device with an IPv4 address. Its index
+# and address are saved in a file, and procd restarts the daemon when this
+# file has changed.
+get_device() {
+	local name="$1"
+	local network_device
+	local addr
+
+	network_get_device network_device "$name"
+	for device in "$name" "${network_device:-$name}"; do
+		addr="$(ip -4 -o addr show dev "${device%%:*}" label "$device" 2>/dev/null)"
+		[ -z "$addr" ] || break
+	done
+	[ -n "$addr" ] || return 1
+
+	mkdir -p "$STATE_DIR"
+	# only the index and the address matter, vis does not use the netmask
+	set -- $addr
+	echo "$device ${1%:} ${4%/*}" > "$STATE_DIR/$name"
+}
+
 vis_start() {
 	local config="$1"
 	local interface
+	local name
+	local device
+	local devices
+	local files
 
 	if [ "$config" != "general" ]; then
 		log_once warn "Section $config is ignored, only the section general is used"
@@ -28,11 +54,24 @@ vis_start() {
 		return 1
 	fi
 
-	procd_open_instance "${config}"
-	procd_set_param command /usr/sbin/vis
-	procd_append_param command -D
-	procd_append_param command ${interface}
-	procd_set_param netdev $interface
+	for name in $interface; do
+		# vis exits when one of its interfaces has no address
+		if ! get_device "$name"; then
+			log_once warn "Interface $name has no IPv4 address and is not used"
+			continue
+		fi
+
+		# a network and its device can both be in the config
+		case " $devices " in *" $device "*) continue ;; esac
+
+		devices="$devices $device"
+		files="$files $STATE_DIR/$name"
+	done
+	[ -n "$devices" ] || return 1
+
+	procd_open_instance "$config"
+	procd_set_param command /usr/sbin/vis -D $devices
+	procd_set_param file $files
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1
@@ -40,6 +79,8 @@ vis_start() {
 }
 
 start_service() {
+	. /lib/functions/network.sh
+
 	config_load "vis"
 	config_foreach vis_start vis
 }

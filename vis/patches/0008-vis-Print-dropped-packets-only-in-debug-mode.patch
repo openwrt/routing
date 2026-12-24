@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:26:07 +0100
+Subject: [PATCH] vis: Print dropped packets only in debug mode
+
+Every packet that vis could not use was written to the system log, so
+any host that reaches the UDP port could flood it.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ udp_server.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/udp_server.c
++++ b/udp_server.c
+@@ -350,7 +350,7 @@ void *udp_server() {
+ 								if ( pthread_mutex_unlock( &hash_mutex ) < 0 )
+ 									debug_output( "Error - could not unlock mutex (udp server): %s \n", strerror( errno ) );
+ 
+-							} else {
++							} else if ( debug_level > 0 ) {
+ 
+ 								debug_output( "Warning - dropping UDP packet: hash mutext is locked (%s)\n", strerror( EBUSY ) );
+ 
+@@ -358,7 +358,7 @@ void *udp_server() {
+ 
+ 						}
+ 
+-					} else {
++					} else if ( debug_level > 0 ) {
+ 
+ 						if ( (buff_len >= sizeof(struct vis_packet21)) ) {
+ 

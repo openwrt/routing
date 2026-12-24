@@ -1,0 +1,27 @@
+From fecd1ab3a367255343e792613bb5fd922288ad7b Mon Sep 17 00:00:00 2001
+From: Yihong Wu <contact@domosekai.com>
+Date: Fri, 25 Nov 2022 03:39:35 +0000
+Subject: [PATCH] Drop off-link adverts that may have been forwarded
+
+The second hunk is left out, because 0.2.6 already skips a packet when
+read_solicit() returns 0.
+
+https://github.com/DanielAdolfsson/ndppd/commit/fecd1ab3a367255343e792613bb5fd922288ad7b
+---
+ src/iface.cc | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+--- a/src/iface.cc
++++ b/src/iface.cc
+@@ -404,6 +404,11 @@ ssize_t iface::read_solicit(address& sad
+     taddr = ns.nd_ns_target;
+     daddr = ip6h.ip6_dst;
+     saddr = ip6h.ip6_src;
++
++    // Drop packets with hop limit less than 255 (might have been forwarded)
++    if (ip6h.ip6_ctlun.ip6_un1.ip6_un1_hlim != 255) {
++        return 0;
++    }
+     
+     // Ignore packets sent from this machine
+     if (iface::is_local(saddr) == true) {

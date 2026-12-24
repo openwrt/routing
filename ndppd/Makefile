@@ -71,7 +71,7 @@ define Package/ndppd/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ndppd $(1)/usr/sbin/
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/ndppd.init $(1)/etc/init.d/ndppd
-	$(INSTALL_CONF) $(PKG_BUILD_DIR)/ndppd.conf-dist $(1)/etc/ndppd.conf
+	$(INSTALL_CONF) ./files/ndppd.conf $(1)/etc/ndppd.conf
 endef
 
 $(eval $(call BuildPackage,ndppd))

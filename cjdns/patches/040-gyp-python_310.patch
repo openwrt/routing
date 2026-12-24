@@ -1,13 +1,23 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:00:00 +0100
+Subject: [PATCH] gyp: take MutableSet from collections.abc
+
+Python 3.10 removed it from collections, and gyp stopped with an
+AttributeError. Not upstream, newer cjdns releases do not bundle libuv
+and gyp anymore.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
 --- a/node_build/dependencies/libuv/build/gyp/pylib/gyp/common.py
 +++ b/node_build/dependencies/libuv/build/gyp/pylib/gyp/common.py
-@@ -4,7 +4,11 @@
+@@ -4,7 +4,10 @@
  
  from __future__ import with_statement
  
 -import collections
 +try:
-+  # Python 3.10
-+  from six.moves import collections_abc as collections
++  import collections.abc as collections
 +except ImportError:
 +  import collections
  import errno

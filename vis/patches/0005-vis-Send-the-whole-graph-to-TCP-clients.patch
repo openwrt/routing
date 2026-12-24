@@ -1,0 +1,172 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 01:53:32 +0100
+Subject: [PATCH] vis: Send the whole graph to TCP clients
+
+The socket of a client was non blocking and vis wrote to it only once.
+A graph that did not fit into the send buffer was cut off and the
+connection was closed. Go on after a short write, wait for a slow client
+and give up ten seconds after the start of the graph.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 95 +++++++++++++++++++++++++++++++++++++++++++++++++----------
+ vis.h |  3 ++
+ 2 files changed, 83 insertions(+), 15 deletions(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -38,7 +38,9 @@
+ #include <signal.h>
+ #include <getopt.h>
+ #include <paths.h>
++#include <poll.h>
+ #include <syslog.h>
++#include <time.h>
+ 
+ 
+ #include "vis.h"
+@@ -613,13 +615,85 @@ static void release_buffer( buffer_t *bu
+ 
+ 
+ 
++/* milliseconds on a clock that nobody sets */
++static int64_t uptime_ms( void ) {
++
++	struct timespec ts;
++
++	clock_gettime( CLOCK_MONOTONIC, &ts );
++
++	return (int64_t)ts.tv_sec * 1000 + ts.tv_nsec / 1000000;
++
++}
++
++
++
++/* waits until the socket is ready, returns 0 after the deadline or when vis ends */
++static int wait_for_client( int socket, short events, int64_t deadline ) {
++
++	struct pollfd pfd = { .fd = socket, .events = events };
++	int64_t left;
++	int ret;
++
++	while ( !is_aborted() && ( left = deadline - uptime_ms() ) > 0 ) {
++
++		ret = poll( &pfd, 1, left < 1000 ? left : 1000 );
++
++		if ( ret > 0 )
++			return 1;
++
++		if ( ret < 0 && errno != EINTR )
++			return 0;
++
++	}
++
++	return 0;
++
++}
++
++
++
++/* returns 0 if the client has left or did not take everything before the deadline */
++static int send_all( int socket, const char *data, int64_t deadline ) {
++
++	size_t len = strlen( data );
++	ssize_t ret;
++
++	while ( len > 0 ) {
++
++		ret = send( socket, data, len, MSG_DONTWAIT | MSG_NOSIGNAL );
++
++		if ( ret >= 0 ) {
++
++			data += ret;
++			len -= ret;
++
++		} else if ( errno == EAGAIN ) {
++
++			if ( !wait_for_client( socket, POLLOUT, deadline ) )
++				return 0;
++
++		} else if ( errno != EINTR ) {
++
++			return 0;
++
++		}
++
++	}
++
++	return 1;
++
++}
++
++
++
+ void *tcp_server( void *arg ) {
+ 
+ 	struct thread_data *thread_data = ((struct thread_data*) arg);
+ 	buffer_t *buffer;
+ 	uint32_t last_number = 0;
+-	size_t ret, len;
+-	char* send_buffer = NULL;
++	int64_t deadline;
++	int sent;
+ 
+ 	while ( !is_aborted() ) {
+ 
+@@ -627,19 +701,14 @@ void *tcp_server( void *arg ) {
+ 
+ 		if ( buffer != NULL ) {
+ 
+-			if (thread_data->format == dot_draw) {
+-				send_buffer = buffer->dot_buffer;
+-			} else {
+-				send_buffer = buffer->json_buffer;
+-			}
+-
+-			len = strlen( send_buffer );
+-			ret = write( thread_data->socket, send_buffer, len );
++			/* a slow client keeps the buffer, so do not wait forever */
++			deadline = uptime_ms() + TCP_TIMEOUT;
++			sent = send_all( thread_data->socket, thread_data->format == dot_draw ? buffer->dot_buffer : buffer->json_buffer, deadline );
+ 
+ 			last_number = buffer->number;
+ 			release_buffer( buffer );
+ 
+-			if ( ret != len || (thread_data->format == json) )
++			if ( !sent || thread_data->format == json )
+ 				break;
+ 
+ 		}
+@@ -665,7 +734,6 @@ void create_tcp_server ( int32_t socket,
+ 	struct thread_data *thread_data;
+ 	pthread_t tcp_server_thread;
+ 	struct sockaddr_in addr_client;
+-	int32_t unix_opts;
+ 	socklen_t len_inet;
+ 
+ 	thread_data = debugMalloc( sizeof(struct thread_data), 1003 );
+@@ -680,9 +748,6 @@ void create_tcp_server ( int32_t socket,
+ 	if ( debug_level > 0 )
+ 		debug_output( "New TCP client connected: %s \n", thread_data->ip );
+ 
+-	/* make tcp socket non blocking */
+-	unix_opts = fcntl( thread_data->socket, F_GETFL, 0 );
+-	fcntl( thread_data->socket, F_SETFL, unix_opts | O_NONBLOCK );
+ 
+ 	pthread_create( &tcp_server_thread, NULL, &tcp_server, thread_data );
+ 	pthread_detach( tcp_server_thread );
+--- a/vis.h
++++ b/vis.h
+@@ -48,6 +48,9 @@
+ #define DOT_DRAW_PORT 2004
+ #define JSON_PORT 2005
+ 
++/* milliseconds that a TCP client has for one graph */
++#define TCP_TIMEOUT 10000
++
+ #define ADDR_STR_LEN 16
+ 
+ 

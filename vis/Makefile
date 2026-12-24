@@ -30,6 +30,7 @@ define Package/vis
   DEPENDS:=+libpthread
   TITLE:=visualization server for B.A.T.M.A.N. layer 3
   URL:=https://www.open-mesh.org/
+  USERID:=vis:vis
 endef
 
 define Package/vis/description

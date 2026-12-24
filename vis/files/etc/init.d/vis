@@ -74,6 +74,7 @@ vis_start() {
 	procd_open_instance "$config"
 	procd_set_param command /usr/sbin/vis -D $devices
 	procd_set_param file $files
+	procd_set_param user vis
 	procd_set_param respawn
 	procd_set_param stdout 1
 	procd_set_param stderr 1

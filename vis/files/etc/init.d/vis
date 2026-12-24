@@ -2,15 +2,29 @@
 START=90
 USE_PROCD=1
 
+STATE_DIR=/var/run/vis
+
+# Writes a message to the log, but only once until the service is stopped.
+log_once() {
+	grep -qsxF "$2" "$STATE_DIR/.messages" && return
+
+	mkdir -p "$STATE_DIR"
+	echo "$2" >> "$STATE_DIR/.messages"
+	logger -t vis -p "daemon.$1" "$2"
+}
+
 vis_start() {
 	local config="$1"
 	local interface
 
-	[ "$config" = "general" ] || return 1
+	if [ "$config" != "general" ]; then
+		log_once warn "Section $config is ignored, only the section general is used"
+		return 1
+	fi
 
 	config_get interface "$config" interface
-	if [ "$interface" = "" ]; then
-		echo $1 Error, you must specify at least a network interface
+	if [ -z "$interface" ]; then
+		log_once err "Section $config has no interface"
 		return 1
 	fi
 
@@ -19,12 +33,19 @@ vis_start() {
 	procd_append_param command -D
 	procd_append_param command ${interface}
 	procd_set_param netdev $interface
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
 	procd_close_instance
 }
 
 start_service() {
 	config_load "vis"
 	config_foreach vis_start vis
+}
+
+stop_service() {
+	rm -rf "$STATE_DIR"
 }
 
 service_triggers() {

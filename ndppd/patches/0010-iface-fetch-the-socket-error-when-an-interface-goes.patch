@@ -1,0 +1,46 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:27:26 +0100
+Subject: [PATCH] iface: fetch the socket error when an interface goes down
+
+The error stayed on the socket, so poll() returned at once every time
+and ndppd used a whole CPU core. Upstream commit b67f560 ends the daemon
+instead, which also stops the proxies on all other interfaces.
+
+End it only when the socket itself is lost, because then there is nothing
+to fetch.
+
+This is not upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/iface.cc | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+
+--- a/src/iface.cc
++++ b/src/iface.cc
+@@ -678,6 +678,24 @@ int iface::poll_all()
+ 
+         bool is_pfd = i++ % 2;
+ 
++        if (f_it->revents & (POLLERR | POLLHUP | POLLNVAL)) {
++            // An interface that goes down leaves an error on its socket, and
++            // poll() returns at once until somebody fetches that error.
++            int err = 0;
++            socklen_t err_len = sizeof(err);
++
++            if (getsockopt(f_it->fd, SOL_SOCKET, SO_ERROR, &err, &err_len) < 0
++                || (f_it->revents & (POLLHUP | POLLNVAL))) {
++                // This can not be cleared, so only a new start helps.
++                logger::error() << "Lost the socket of interface '" << i_it->second->_name << "'";
++                return -1;
++            }
++
++            // It is 0 when a write to the same socket has fetched the error.
++            if (err)
++                logger::error() << "Error on interface '" << i_it->second->_name << "': " << strerror(err);
++        }
++
+         if (!(f_it->revents & POLLIN)) {
+             continue;
+         }

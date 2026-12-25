@@ -86,7 +86,9 @@ batmand_start() {
 	local name
 	local device
 	local old_device
-	local devices
+	local up
+	local first
+	local others
 	local files
 
 	if [ "$config" != "general" ]; then
@@ -103,10 +105,13 @@ batmand_start() {
 	for name in $interface; do
 		interfaces="$interfaces $name"
 
+		up=1
+		get_device "$name" || up=0
+
 		# an interface that goes down keeps its last device, so that the
 		# routes over the other interfaces are not interrupted. When this
 		# device has an address, another network uses it now, so forget it.
-		if ! get_device "$name" && [ -e "$STATE_DIR/$name" ]; then
+		if [ "$up" -eq 0 ] && [ -e "$STATE_DIR/$name" ]; then
 			read -r _ old_device _ < "$STATE_DIR/$name"
 			if [ -n "$(get_address "$old_device")" ]; then
 				rm "$STATE_DIR/$name"
@@ -122,12 +127,18 @@ batmand_start() {
 		fi
 
 		# a network and its device can both be in the config
-		case " $devices " in *" $device "*) continue ;; esac
+		case " $first$others " in *" $device "*) continue ;; esac
 
-		devices="$devices $device"
+		# the first interface gives the node its address, so take one
+		# that has an address
+		if [ "$up" -eq 1 ] && [ -z "$first" ]; then
+			first="$device"
+		else
+			others="$others $device"
+		fi
 		files="$files $STATE_DIR/$name"
 	done
-	[ -n "$devices" ] || return 1
+	[ -n "$files" ] || return 1
 
 	config_get hnas "$config" hna
 	config_get gateway_class "$config" gateway_class
@@ -155,7 +166,7 @@ batmand_start() {
 	[ "$disable_client_nat" -eq 1 ] && procd_append_param command --disable-client-nat
 	[ "$disable_aggregation" -eq 1 ] && procd_append_param command --disable-aggregation
 
-	procd_append_param command $devices
+	procd_append_param command $first $others
 	procd_set_param file $files
 	procd_set_param respawn
 	procd_set_param stdout 1

@@ -2,6 +2,16 @@
 START=90
 USE_PROCD=1
 
+STATE_DIR=/var/run/batmand
+
+# Writes a message to the log, but only once until the service is stopped.
+log_once() {
+	grep -qsxF "$2" "$STATE_DIR/.messages" && return
+
+	echo "$2" >> "$STATE_DIR/.messages"
+	logger -t batmand -p "daemon.$1" "$2"
+}
+
 batmand_start() {
 	local config="$1"
 	local interface
@@ -16,11 +26,14 @@ batmand_start() {
 	local disable_client_nat
 	local disable_aggregation
 
-	[ "$config" = "general" ] || return 1
+	if [ "$config" != "general" ]; then
+		log_once warn "Section $config is ignored, only the section general is used"
+		return 1
+	fi
 
 	config_get interface "$config" interface
-	if [ "$interface" = "" ]; then
-		echo $1 Error, you must specify at least a network interface
+	if [ -z "$interface" ]; then
+		log_once err "Section $config has no interface"
 		return 1
 	fi
 
@@ -52,12 +65,22 @@ batmand_start() {
 
 	procd_append_param command ${interface}
 	procd_set_param netdev ${interface}
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
 	procd_close_instance
 }
 
 start_service() {
+	# exists until the service is stopped
+	mkdir -p "$STATE_DIR"
+
 	config_load "batmand"
 	config_foreach batmand_start batmand
+}
+
+stop_service() {
+	rm -rf "$STATE_DIR"
 }
 
 service_triggers() {

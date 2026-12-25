@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:57 +0100
+Subject: [PATCH] batmand: Don't stop a gateway because of an empty datagram
+
+recvfrom() returns 0 for an empty datagram and does not set errno. When
+an earlier call had left an error there, gw_listen() took it for its own
+and ended. The daemon still announced itself as a gateway, but nobody was
+served anymore.
+
+Look at errno only after an error, also in the other three places.
+
+Fixes: fbad30dff1df ("new udp tunnel layout - phase two: data transfer through tunnel is now working now using non-blocking sockets for faster apcket processing and less errors ips are being timeoutet after 120 seconds gateway creates new routing table entries for correct routing through the tunnel ip rules still not fully functional  :(")
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 8 ++++----
+ 1 file changed, 4 insertions(+), 4 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -304,7 +304,7 @@ void *client_to_gw_tun(void *arg)
+ 
+ 			}
+ 
+-			if (errno != EWOULDBLOCK) {
++			if ((buff_len < 0) && (errno != EWOULDBLOCK)) {
+ 				debug_output(0, "Error - gateway client can't receive packet: %s\n", strerror(errno));
+ 				break;
+ 			}
+@@ -351,7 +351,7 @@ void *client_to_gw_tun(void *arg)
+ 				}
+ 			}
+ 
+-			if (errno != EWOULDBLOCK) {
++			if ((buff_len < 0) && (errno != EWOULDBLOCK)) {
+ 				debug_output(0, "Error - gateway client can't read tun data: %s\n", strerror(errno));
+ 				break;
+ 			}
+@@ -710,7 +710,7 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 			}
+ 
+-			if (errno != EWOULDBLOCK) {
++			if ((buff_len < 0) && (errno != EWOULDBLOCK)) {
+ 				debug_output(0, "Error - gateway can't receive packet: %s\n", strerror(errno));
+ 				break;
+ 			}
+@@ -741,7 +741,7 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 			}
+ 
+-			if (errno != EWOULDBLOCK) {
++			if ((buff_len < 0) && (errno != EWOULDBLOCK)) {
+ 				debug_output(0, "Error - gateway can't read tun data: %s\n", strerror(errno));
+ 				break;
+ 			}

@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 14:57:27 +0100
+Subject: [PATCH] batmand: Validate each message before processing it
+
+Read the HNA count only after checking that the current header fits.
+Check the end of this message against both the datagram length and
+the aggregate limit before processing its payload. Stop at the first
+incomplete or oversized message, preserving any valid prefix.
+
+Reject negative or oversized HNA lengths at the forwarding queue
+boundary as well, including when aggregation is disabled.
+
+Fixes: b8a765f0e122 ("fix aggregation")
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c   | 13 ++++++++-----
+ schedule.c |  5 +++++
+ 2 files changed, 13 insertions(+), 5 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -845,17 +845,21 @@ int8_t batman(void)
+ 
+ 		curr_time = get_time_msec();
+ 		curr_packet_len = 0;
+-		bat_packet = (struct bat_packet *)in;
+ 
+ 		addr_to_string(neigh, neigh_str, sizeof(neigh_str));
+ 		addr_to_string(if_incoming->addr.sin_addr.s_addr, ifaddr_str, sizeof(ifaddr_str));
+ 
+ 		while ((curr_packet_len + (int)sizeof(struct bat_packet) <= packet_len) &&
+-			(curr_packet_len + (int)sizeof(struct bat_packet) + bat_packet->hna_len * 5 <= packet_len) &&
+-			(curr_packet_len + (int)sizeof(struct bat_packet) + bat_packet->hna_len * 5 <= MAX_AGGREGATION_BYTES)) {
++		       (curr_packet_len + (int)sizeof(struct bat_packet) <= MAX_AGGREGATION_BYTES)) {
++			int next_offset;
+ 
+ 			bat_packet = (struct bat_packet *)(in + curr_packet_len);
+-			curr_packet_len += sizeof(struct bat_packet) + bat_packet->hna_len * 5;
++			hna_buff_len = bat_packet->hna_len * 5;
++			next_offset = curr_packet_len + sizeof(struct bat_packet) + hna_buff_len;
++			if (next_offset > packet_len || next_offset > MAX_AGGREGATION_BYTES)
++				break;
++
++			curr_packet_len = next_offset;
+ 
+ 			/* network to host order for our 16bit seqno */
+ 			bat_packet->seqno = ntohs(bat_packet->seqno);
+@@ -869,7 +873,6 @@ int8_t batman(void)
+ 
+ 			debug_output(4, "Received BATMAN packet via NB: %s, IF: %s %s (from OG: %s, via old OG: %s, seqno %d, tq %d, TTL %d, V %d, IDF %d) \n", neigh_str, if_incoming->dev, ifaddr_str, orig_str, prev_sender_str, bat_packet->seqno, bat_packet->tq, bat_packet->ttl, bat_packet->version, has_directlink_flag);
+ 
+-			hna_buff_len = bat_packet->hna_len * 5;
+ 			hna_recv_buff = (hna_buff_len > 4 ? (unsigned char *)(bat_packet + 1) : NULL);
+ 
+ 			list_for_each(list_pos, &if_list) {
+--- a/schedule.c
++++ b/schedule.c
+@@ -130,6 +130,11 @@ void schedule_forward_packet(struct orig
+ 
+ 	debug_output(4, "schedule_forward_packet():  \n");
+ 
++	if (hna_buff_len < 0 || sizeof(*in) + hna_buff_len > MAX_AGGREGATION_BYTES) {
++		prof_stop(PROF_schedule_forward_packet);
++		return;
++	}
++
+ 	if (in->ttl <= 1) {
+ 		debug_output(4, "ttl exceeded \n");
+ 		prof_stop(PROF_schedule_forward_packet);

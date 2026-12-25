@@ -1,0 +1,33 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:43 +0100
+Subject: [PATCH] batmand: Don't send leftovers in the requests of a gateway
+ client
+
+The client built its keep alive request in the buffer that also carries
+the tunneled traffic, so parts of an earlier packet were sent along. The
+gateway sees this traffic anyway, but it does not belong there.
+
+Use a separate buffer for this request.
+
+Fixes: c17e6efc3e5a ("reactive unstable warning (packaging completed) merge idea of stateless ip lease refresh from exp")
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 5 ++---
+ 1 file changed, 2 insertions(+), 3 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -365,10 +365,9 @@ after_incoming_packet:
+ 			((int)(current_time - (last_refresh_attempt + 1000)) > 0)) {
+ 
+ 			if (num_refresh_lease < 12) {
++				unsigned char request[100] = { TUNNEL_KEEPALIVE_REQUEST };
+ 
+-				buff[0] = TUNNEL_KEEPALIVE_REQUEST;
+-
+-				if (sendto(udp_sock, buff, 100, 0, (struct sockaddr *)&gw_addr, sizeof(struct sockaddr_in)) < 0)
++				if (sendto(udp_sock, request, sizeof(request), 0, (struct sockaddr *)&gw_addr, sizeof(struct sockaddr_in)) < 0)
+ 					debug_output(0, "Error - can't send keep alive request to gateway: %s \n", strerror(errno));
+ 
+ 				num_refresh_lease++;

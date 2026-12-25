@@ -1,0 +1,73 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 14:57:27 +0100
+Subject: [PATCH] batmand: Initialize gateway control replies separately
+
+Build each control reply in a fresh zero-padded buffer. Preserve the
+100-byte wire length, the existing type for address assignments and
+the status for both known and unknown keepalive clients. This keeps
+unrelated traffic in the shared receive buffer out of the reply.
+
+Fixes: 56daaa2681b7 ("new udp tunnel layout - phase one: old tcp control channel removed udp connection divided into control messages and data messages request ip for tun interface from gateway")
+Fixes: 13b180394dde ("get ip from gateway proactively remove checksum calculations and packet tracker")
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 24 ++++++++++++++----------
+ 1 file changed, 14 insertions(+), 10 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -668,32 +668,35 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 					break;
+ 				/* client asks us to refresh the IP lease */
+-				case TUNNEL_KEEPALIVE_REQUEST:
+-					gw_client = ((struct gw_client *)hash_find(wip_hash, &addr.sin_addr.s_addr));
++				case TUNNEL_KEEPALIVE_REQUEST: {
++					unsigned char reply[100] = { TUNNEL_IP_INVALID };
+ 
+-					buff[0] = TUNNEL_IP_INVALID;
++					gw_client = ((struct gw_client *)hash_find(wip_hash, &addr.sin_addr.s_addr));
+ 
+ 					if (gw_client != NULL) {
+ 						gw_client->last_keep_alive = current_time;
+-						buff[0] = TUNNEL_KEEPALIVE_REPLY;
++						reply[0] = TUNNEL_KEEPALIVE_REPLY;
+ 					}
+ 
+ 					addr_to_string(addr.sin_addr.s_addr, str, sizeof(str));
+ 
+-					if (sendto(batman_if->udp_tunnel_sock, buff, 100, 0, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
+-						debug_output(0, "Error - can't send %s to client (%s): %s \n", (buff[0] == TUNNEL_KEEPALIVE_REPLY ? "keep alive reply" : "invalid ip information"), str, strerror(errno));
++					if (sendto(batman_if->udp_tunnel_sock, reply, sizeof(reply), 0, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
++						debug_output(0, "Error - can't send %s to client (%s): %s \n", (reply[0] == TUNNEL_KEEPALIVE_REPLY ? "keep alive reply" : "invalid ip information"), str, strerror(errno));
+ 						continue;
+ 					}
+ 
+-					debug_output(3, "Gateway - send %s to client: %s \n", (buff[0] == TUNNEL_KEEPALIVE_REPLY ? "keep alive reply" : "invalid ip information"), str);
++					debug_output(3, "Gateway - send %s to client: %s \n", (reply[0] == TUNNEL_KEEPALIVE_REPLY ? "keep alive reply" : "invalid ip information"), str);
+ 					break;
++				}
+ 				/* client requests a fresh IP */
+-				case TUNNEL_IP_REQUEST:
++				case TUNNEL_IP_REQUEST: {
++					unsigned char reply[100] = { TUNNEL_IP_REQUEST };
++
+ 					gw_client = get_ip_addr(&addr, &wip_hash, &vip_hash, &free_ip_list, next_free_ip);
+ 
+-					memcpy(buff + 1, (char *)&gw_client->vip_addr, 4);
++					memcpy(reply + 1, &gw_client->vip_addr, 4);
+ 
+-					if (sendto(batman_if->udp_tunnel_sock, buff, 100, 0, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
++					if (sendto(batman_if->udp_tunnel_sock, reply, sizeof(reply), 0, (struct sockaddr *)&addr, sizeof(struct sockaddr_in)) < 0) {
+ 						addr_to_string(addr.sin_addr.s_addr, str, sizeof (str));
+ 						debug_output(0, "Error - can't send requested ip to client (%s): %s \n", str, strerror(errno));
+ 						continue;
+@@ -704,6 +707,7 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 					debug_output(3, "Gateway - assigned %s to client: %s \n", str, gw_addr);
+ 					break;
+ 				}
++				}
+ 
+ 			}
+ 

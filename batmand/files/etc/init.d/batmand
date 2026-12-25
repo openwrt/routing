@@ -154,6 +154,13 @@ batmand_start() {
 	config_get_bool disable_client_nat "$config" disable_client_nat 0
 	config_get_bool disable_aggregation "$config" disable_aggregation 0
 
+	# batmand needs the iptables tool to add its NAT rules
+	if [ "${routing_class:-0}" != "0" ] || [ -n "$preferred_gateway" ]; then
+		if [ "$disable_client_nat" -eq 0 ] && ! command -v iptables > /dev/null; then
+			log_once warn "iptables is not installed, so batmand cannot add NAT for the tunnel to the gateway"
+		fi
+	fi
+
 	procd_open_instance "$config"
 	procd_set_param command /usr/sbin/batmand --no-detach
 

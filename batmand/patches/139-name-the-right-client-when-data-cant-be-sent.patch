@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 20:19:54 +0100
+Subject: [PATCH] batmand: Name the right client when data can't be sent
+
+The error message of the gateway had the address of the client that was
+handled before.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -753,8 +753,10 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 					buff[0] = TUNNEL_DATA;
+ 
+-					if (sendto(batman_if->udp_tunnel_sock, buff, buff_len + 1, 0, (struct sockaddr *)&client_addr, sizeof(struct sockaddr_in)) < 0)
++					if (sendto(batman_if->udp_tunnel_sock, buff, buff_len + 1, 0, (struct sockaddr *)&client_addr, sizeof(struct sockaddr_in)) < 0) {
++						addr_to_string(gw_client->wip_addr, str, sizeof(str));
+ 						debug_output(0, "Error - can't send data to client (%s): %s \n", str, strerror(errno));
++					}
+ 
+ 				} else {
+ 

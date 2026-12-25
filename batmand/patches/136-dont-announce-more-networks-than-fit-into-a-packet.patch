@@ -1,0 +1,140 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:56 +0100
+Subject: [PATCH] batmand: Don't announce more networks than fit into a packet
+
+All announced networks are copied into a buffer of MAX_AGGREGATION_BYTES
+when the own packet is built. With 99 or more of them the copy wrote past
+the end of that buffer.
+
+Refuse a network that does not fit anymore and print an error. It gets no
+local routes and rules either. The addresses of the further interfaces
+are announced in the same way, so they go first at the start.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ hna.c        | 18 ++++++++++++++----
+ hna.h        |  2 +-
+ posix/init.c | 11 ++++++-----
+ 3 files changed, 21 insertions(+), 10 deletions(-)
+
+--- a/hna.c
++++ b/hna.c
+@@ -91,7 +91,7 @@ void hna_init(void)
+ }
+ 
+ /* this function can be called when the daemon starts or at runtime */
+-void hna_local_task_add_ip(uint32_t ip_addr, uint16_t netmask, uint8_t route_action)
++void hna_local_task_add_ip(uint32_t ip_addr, uint16_t netmask, uint8_t route_action, uint8_t first)
+ {
+ 	struct hna_task *hna_task;
+ 
+@@ -106,7 +106,10 @@ void hna_local_task_add_ip(uint32_t ip_a
+ 	if (pthread_mutex_lock(&hna_chg_list_mutex) != 0)
+ 		debug_output(0, "Error - could not lock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
+ 
+-	list_add_tail(&hna_task->list, &hna_chg_list);
++	if (first)
++		list_add(&hna_task->list, &hna_chg_list);
++	else
++		list_add_tail(&hna_task->list, &hna_chg_list);
+ 
+ 	if (pthread_mutex_unlock(&hna_chg_list_mutex) != 0)
+ 		debug_output(0, "Error - could not unlock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
+@@ -175,7 +178,7 @@ void hna_local_task_add_str(char *hna_st
+ 	*slash_ptr = '/';
+ 
+ 	tmp_ip_holder.s_addr = (tmp_ip_holder.s_addr & htonl(0xFFFFFFFF << (32 - netmask)));
+-	hna_local_task_add_ip(tmp_ip_holder.s_addr, netmask, route_action);
++	hna_local_task_add_ip(tmp_ip_holder.s_addr, netmask, route_action, 0);
+ }
+ 
+ static void hna_local_buffer_fill(void)
+@@ -207,6 +210,7 @@ void hna_local_task_exec(void)
+ 	struct hna_task *hna_task;
+ 	struct hna_local_entry *hna_local_entry;
+ 	char hna_addr_str[ADDR_STR_LEN];
++	int num_hna;
+ 
+ 	if (pthread_mutex_trylock(&hna_chg_list_mutex) != 0)
+ 		return;
+@@ -221,6 +225,7 @@ void hna_local_task_exec(void)
+ 
+ 		hna_local_entry = NULL;
+ 		prev_list_head = (struct list_head *)&hna_list;
++		num_hna = 0;
+ 
+ 		list_for_each_safe(hna_pos, hna_pos_tmp, &hna_list) {
+ 
+@@ -244,12 +249,17 @@ void hna_local_task_exec(void)
+ 
+ 			prev_list_head = &hna_local_entry->list;
+ 			hna_local_entry = NULL;
++			num_hna++;
+ 
+ 		}
+ 
+ 		if (hna_local_entry == NULL) {
+ 
+-			if (hna_task->route_action == ROUTE_ADD) {
++			/* all announced networks have to fit into one packet */
++			if ((hna_task->route_action == ROUTE_ADD) &&
++			    (sizeof(struct bat_packet) + (num_hna + 1) * 5 > MAX_AGGREGATION_BYTES)) {
++				debug_output(0, "Error - can't announce more than %i networks, ignoring %s/%i\n", num_hna, hna_addr_str, hna_task->netmask);
++			} else if (hna_task->route_action == ROUTE_ADD) {
+ 				debug_output(3, "Adding HNA to announce network list: %s/%i\n", hna_addr_str, hna_task->netmask);
+ 
+ 				/* add node */
+--- a/hna.h
++++ b/hna.h
+@@ -73,7 +73,7 @@ struct hna_orig_ptr
+ 
+ void hna_init(void);
+ void hna_free(void);
+-void hna_local_task_add_ip(uint32_t ip_addr, uint16_t netmask, uint8_t route_action);
++void hna_local_task_add_ip(uint32_t ip_addr, uint16_t netmask, uint8_t route_action, uint8_t first);
+ void hna_local_task_add_str(char *hna_string, uint8_t route_action, uint8_t runtime);
+ void hna_local_task_exec(void);
+ void hna_local_print(int sock);
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -835,7 +835,7 @@ static int is_own_address(uint32_t addr)
+ 	return found;
+ }
+ 
+-static void activate_interface(struct batman_if *batman_if)
++static void activate_interface(struct batman_if *batman_if, uint8_t at_start)
+ {
+ 	struct ifreq int_req;
+ 	uint32_t old_addr;
+@@ -978,9 +978,10 @@ static void activate_interface(struct ba
+ 	if (batman_if->if_num > 0) {
+ 		/* it came back with another address */
+ 		if ((old_addr != 0) && (old_addr != batman_if->addr.sin_addr.s_addr) && (!is_own_address(old_addr)))
+-			hna_local_task_add_ip(old_addr, 32, ROUTE_DEL);
++			hna_local_task_add_ip(old_addr, 32, ROUTE_DEL, 0);
+ 
+-		hna_local_task_add_ip(batman_if->addr.sin_addr.s_addr, 32, ROUTE_ADD);
++		/* at the start it goes before the networks, because not all of them may fit into the packet */
++		hna_local_task_add_ip(batman_if->addr.sin_addr.s_addr, 32, ROUTE_ADD, at_start);
+ 	}
+ 
+ 	interface_listen_sockets();
+@@ -1007,7 +1008,7 @@ void init_interface(struct batman_if *ba
+ 	}
+ 
+ 	if (is_interface_up(batman_if->dev))
+-		activate_interface(batman_if);
++		activate_interface(batman_if, 1);
+ }
+ 
+ void check_inactive_interfaces(void)
+@@ -1023,7 +1024,7 @@ void check_inactive_interfaces(void)
+ 		batman_if = list_entry(list_pos, struct batman_if, list);
+ 
+ 		if ((!batman_if->if_active) && (is_interface_up(batman_if->dev)))
+-			activate_interface(batman_if);
++			activate_interface(batman_if, 0);
+ 	}
+ }
+ 

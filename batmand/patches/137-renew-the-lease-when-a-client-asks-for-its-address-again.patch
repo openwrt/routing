@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 20:19:54 +0100
+Subject: [PATCH] batmand: Renew the lease when a client asks for its address
+ again
+
+A client that was restarted asks for an address and gets the same one as
+before. For the client the lease starts at this moment, but the gateway
+still counted from the last renewal. So it could take the address away
+too early and give it to another client.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -699,6 +699,7 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 					unsigned char reply[100] = { TUNNEL_IP_REQUEST };
+ 
+ 					gw_client = get_ip_addr(&addr, &wip_hash, &vip_hash, &free_ip_list, next_free_ip);
++					gw_client->last_keep_alive = current_time;
+ 
+ 					memcpy(reply + 1, &gw_client->vip_addr, 4);
+ 

@@ -1,0 +1,56 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 20:19:54 +0100
+Subject: [PATCH] batmand: Ignore tunnel data without an IP header
+
+A gateway reads the address of the client from the tunneled packet, and a
+client reads the protocol of a packet from the gateway. When the packet
+was too short for that, they used bytes that an earlier packet had left in
+the buffer.
+
+Ignore such a packet and write an error to the log. The one of the client
+now names the gateway instead of its own address.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 15 ++++++++++++++-
+ 1 file changed, 14 insertions(+), 1 deletion(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -272,7 +272,7 @@ void *client_to_gw_tun(void *arg)
+ 					goto cleanup;
+ 
+ 				if (buff_len < 2) {
+-					debug_output(0, "Error - ignoring gateway packet from %s: packet too small (%i)\n", my_str, buff_len);
++					debug_output(0, "Error - ignoring gateway packet from %s: packet too small (%i)\n", gw_str, buff_len);
+ 					continue;
+ 				}
+ 
+@@ -285,6 +285,12 @@ void *client_to_gw_tun(void *arg)
+ 				switch(buff[0]) {
+ 				/* got data from gateway */
+ 				case TUNNEL_DATA:
++					/* the protocol is in the IP header */
++					if (buff_len < 1 + (int)sizeof(struct iphdr)) {
++						debug_output(0, "Error - ignoring gateway packet from %s: packet too small (%i)\n", gw_str, buff_len);
++						break;
++					}
++
+ 					if (write(tun_fd, buff + 1, buff_len - 1) < 0)
+ 						debug_output(0, "Error - can't write packet: %s\n", strerror(errno));
+ 
+@@ -639,6 +645,13 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 				switch(buff[0]) {
+ 				/* client sends us data that should to the internet */
+ 				case TUNNEL_DATA:
++					/* the address of the client is in the IP header */
++					if (buff_len < 1 + (int)sizeof(struct iphdr)) {
++						addr_to_string(addr.sin_addr.s_addr, str, sizeof(str));
++						debug_output(0, "Error - ignoring client packet from %s: packet too small (%i)\n", str, buff_len);
++						break;
++					}
++
+ 					/* compare_vip() adds 4 bytes, hence buff + 9 */
+ 					gw_client = ((struct gw_client *)hash_find(vip_hash, buff + 9));
+ 

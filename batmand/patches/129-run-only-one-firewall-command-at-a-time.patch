@@ -1,0 +1,57 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 06:37:37 +0100
+Subject: [PATCH] batmand: Run only one firewall command at a time
+
+run_cmd() points stderr of the whole daemon to a pipe, so that it can log
+why iptables has failed. The main thread and the tunnel can both be in
+this function. Then one of them put back the pipe of the other one as
+stderr, and when a command failed, its thread could wait for the end of
+this pipe forever. The tunnel did not work anymore.
+
+Two calls of iptables at the same time can also fail because of the lock
+of its tables. So let one thread wait for the other.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/tun.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/linux/tun.c
++++ b/linux/tun.c
+@@ -31,6 +31,7 @@
+ #include <linux/if.h>     /* ifr_if, ifr_tun */
+ #include <sys/socket.h>
+ #include <stdio.h>
++#include <pthread.h>
+ #include <stdlib.h>       /* system() */
+ #include <sys/wait.h>     /* WEXITSTATUS */
+ #include <stddef.h>
+@@ -51,6 +52,9 @@
+ #define IPTABLES_DEL_ACC "iptables -t nat -D POSTROUTING -s %s/%i -j ACCEPT"
+ 
+ 
++/* the redirection below is valid for all threads */
++static pthread_mutex_t run_cmd_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static int run_cmd(const char *cmd) {
+ 	int error, pipes[2], stderr = -1, ret = 0;
+ 	char error_log[256];
+@@ -62,6 +66,8 @@ static int run_cmd(const char *cmd) {
+ 
+ 	memset(error_log, 0, 256);
+ 
++	pthread_mutex_lock(&run_cmd_mutex);
++
+ 	/* save stderr */
+ 	stderr = dup(STDERR_FILENO);
+ 
+@@ -86,6 +92,8 @@ static int run_cmd(const char *cmd) {
+ 	}
+ 
+ 	close(pipes[0]);
++	pthread_mutex_unlock(&run_cmd_mutex);
++
+ 	return ret;
+ }
+ 

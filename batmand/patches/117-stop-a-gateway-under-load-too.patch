@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 02:24:29 +0100
+Subject: [PATCH] batmand: Stop a gateway under load too
+
+gw_listen() handles packets until there is none left. On a busy gateway
+there is always another one, so the thread did not notice the stop and
+the daemon had to be killed.
+
+Check for the stop with every packet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -623,6 +623,10 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 			while ((buff_len = recvfrom(batman_if->udp_tunnel_sock, buff, sizeof(buff) - 1, 0, (struct sockaddr *)&addr, &addr_len)) > 0) {
+ 
++				/* a busy gateway always finds another packet */
++				if ((is_aborted()) || (gateway_class == 0))
++					goto cleanup;
++
+ 				if (buff_len < 2) {
+ 					addr_to_string(addr.sin_addr.s_addr, str, sizeof(str));
+ 					debug_output(0, "Error - ignoring client packet from %s: packet too small (%i)\n", str, buff_len);
+@@ -720,6 +724,9 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 
+ 			while ((buff_len = read(tun_fd, buff + 1, sizeof(buff) - 2 )) > 0) {
+ 
++				if ((is_aborted()) || (gateway_class == 0))
++					goto cleanup;
++
+ 				gw_client = ((struct gw_client *)hash_find(vip_hash, buff + 13));
+ 
+ 				if (gw_client != NULL) {
+@@ -783,6 +790,7 @@ after_incoming_packet:
+ 
+ 	}
+ 
++cleanup:
+ 	/* delete tun device and routes on exit */
+ 	my_tun_ip[3] = 0;
+ 	add_del_route( *(uint32_t *)my_tun_ip, 16, 0, 0, tun_ifi, tun_dev, 254, ROUTE_TYPE_UNICAST, ROUTE_DEL );

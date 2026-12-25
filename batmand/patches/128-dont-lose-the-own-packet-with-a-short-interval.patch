@@ -1,0 +1,41 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 08:33:16 +0100
+Subject: [PATCH] batmand: Don't lose the own packet with a short interval
+
+With an originator interval of less than 100 ms the next own packet can
+be due at once. schedule_own_packet() then puts it in front of all others,
+but send_outstanding_packets() went on with the packet that had been the
+second one before, and removed both from the list. The own packet was
+never sent, so the node did not announce itself anymore.
+
+Always go on with the first packet of the list.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ schedule.c | 6 ++++--
+ 1 file changed, 4 insertions(+), 2 deletions(-)
+
+--- a/schedule.c
++++ b/schedule.c
+@@ -288,7 +288,7 @@ void schedule_forward_packet(struct orig
+ void send_outstanding_packets(uint32_t curr_time)
+ {
+ 	struct forw_node *forw_node;
+-	struct list_head *forw_pos, *if_pos, *temp;
++	struct list_head *forw_pos, *if_pos;
+ 	struct batman_if *batman_if;
+ 	struct bat_packet *bat_packet;
+ 	char orig_str[ADDR_STR_LEN];
+@@ -298,8 +298,10 @@ void send_outstanding_packets(uint32_t c
+ 	prof_start(PROF_send_outstanding_packets);
+ 
+ 
+-	list_for_each_safe(forw_pos, temp, &forw_list) {
++	while (!list_empty(&forw_list)) {
+ 
++		/* schedule_own_packet() may have added a new first one */
++		forw_pos = forw_list.next;
+ 		forw_node = list_entry(forw_pos, struct forw_node, list);
+ 
+ 		if ((int)(curr_time - forw_node->send_time) < 0)

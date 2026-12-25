@@ -1,0 +1,49 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:41:52 +0100
+Subject: [PATCH] batmand: Keep originators as long as they are needed
+
+An entry for a route over a neighbour points to the originator of this
+neighbour. When only the own messages of the neighbour were lost, or when
+the daemon stood still for a while, this originator could be forgotten
+before the entry, which then read freed memory. Renew both of them
+together.
+
+The time of the last valid message started at zero. Between 24.9 and 49.7
+days of uptime this looked like a time in the future, so entries without
+a valid message were not forgotten anymore. Start an originator with the
+current time and an entry for a neighbour as out of date.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ originator.c | 5 +++++
+ 1 file changed, 5 insertions(+)
+
+--- a/originator.c
++++ b/originator.c
+@@ -51,6 +51,8 @@ struct neigh_node * create_neighbor(stru
+ 	neigh_node->addr = neigh;
+ 	neigh_node->orig_node = orig_neigh_node;
+ 	neigh_node->if_incoming = if_incoming;
++	/* out of date until the caller sets it */
++	neigh_node->last_valid = get_time_msec() - purge_timeout - 1;
+ 
+ 	neigh_node->tq_recv = debugMalloc(sizeof(uint16_t) * global_win_size, 406);
+ 	memset(neigh_node->tq_recv, 0, sizeof(uint16_t) * global_win_size);
+@@ -126,6 +128,7 @@ struct orig_node *get_orig_node( uint32_
+ 	orig_node->orig = addr;
+ 	orig_node->router = NULL;
+ 	orig_node->batman_if = NULL;
++	orig_node->last_valid = get_time_msec();
+ 
+ 	orig_node->bcast_own = debugMalloc( found_ifs * sizeof(TYPE_OF_WORD) * num_words, 404 );
+ 	memset( orig_node->bcast_own, 0, found_ifs * sizeof(TYPE_OF_WORD) * num_words );
+@@ -187,6 +190,8 @@ void update_orig(struct orig_node *orig_
+ 		debug_output(4, "Updating existing last-hop neighbour of originator\n");
+ 
+ 	neigh_node->last_valid = curr_time;
++	/* the entry points to the neighbour, so the neighbour has to stay at least as long */
++	neigh_node->orig_node->last_valid = curr_time;
+ 
+ 	ring_buffer_set(neigh_node->tq_recv, &neigh_node->tq_index, in->tq);
+ 	neigh_node->tq_avg = ring_buffer_avg(neigh_node->tq_recv);

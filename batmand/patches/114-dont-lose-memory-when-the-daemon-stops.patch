@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:41:52 +0100
+Subject: [PATCH] batmand: Don't lose memory when the daemon stops
+
+When the daemon stops, it closes the control socket while unix_listen()
+still waits for a connection. The thread then tried to accept one, which
+failed, and lost the memory of the new client. So a stop often put two
+errors into the log. The second one came from checkLeak(), after
+cleanup() had freed the data that debug_output() reads.
+
+Leave the loop after the stop and free the client when accept() fails.
+Also free the networks that still wait to be announced when the daemon is
+stopped right after the start, and let debug_output() check whether its
+data is still there.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ hna.c               | 9 +++++++++
+ posix/posix.c       | 3 +++
+ posix/unix_socket.c | 7 ++++++-
+ 3 files changed, 18 insertions(+), 1 deletion(-)
+
+--- a/hna.c
++++ b/hna.c
+@@ -753,6 +753,7 @@ void hna_free(void)
+ {
+ 	struct list_head *list_pos, *list_pos_tmp;
+ 	struct hna_local_entry *hna_local_entry;
++	struct hna_task *hna_task;
+ 
+ 	/* hna local */
+ 	list_for_each_safe(list_pos, list_pos_tmp, &hna_list) {
+@@ -768,6 +769,14 @@ void hna_free(void)
+ 	num_hna_local = 0;
+ 	hna_buff_local = NULL;
+ 
++	/* requests that hna_local_task_exec() did not get anymore */
++	list_for_each_safe(list_pos, list_pos_tmp, &hna_chg_list) {
++		hna_task = list_entry(list_pos, struct hna_task, list);
++
++		list_del((struct list_head *)&hna_chg_list, list_pos, &hna_chg_list);
++		debugFree(hna_task, 1712);
++	}
++
+ 	/* hna global */
+ 	if (hna_global_hash != NULL)
+ 		hash_delete(hna_global_hash, _hna_global_hash_del);
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -596,6 +596,9 @@ void cleanup(void) {
+ 	debugFree( debug_clients.mutex, 1222 );
+ 	debugFree( debug_clients.clients_num, 1223 );
+ 
++	/* checkLeak() still prints messages */
++	debug_clients.clients_num = NULL;
++
+ }
+ 
+ 
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -90,7 +90,7 @@ void debug_output(int8_t debug_prio, con
+ 
+ 	}
+ 
+-	if (debug_clients.clients_num[debug_prio_intern] < 1)
++	if ((debug_clients.clients_num == NULL) || (debug_clients.clients_num[debug_prio_intern] < 1))
+ 		return;
+ 
+ 	if (pthread_mutex_trylock((pthread_mutex_t *)debug_clients.mutex[debug_prio_intern] ) != 0) {
+@@ -187,6 +187,10 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 		res = select(max_sock + 1, &tmp_wait_sockets, NULL, NULL, &tv);
+ 
++		/* the main thread has closed the socket already */
++		if (is_aborted())
++			break;
++
+ 		if ( res > 0 ) {
+ 
+ 			/* new client */
+@@ -197,6 +201,7 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 				if ( ( unix_client->sock = accept( unix_if.unix_sock, (struct sockaddr *)&sun_addr, &sun_size) ) == -1 ) {
+ 					debug_output( 0, "Error - can't accept unix client: %s\n", strerror(errno) );
++					debugFree( unix_client, 1224 );
+ 					continue;
+ 				}
+ 

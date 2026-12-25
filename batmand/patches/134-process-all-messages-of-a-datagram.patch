@@ -1,0 +1,78 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 20:19:54 +0100
+Subject: [PATCH] batmand: Process all messages of a datagram
+
+A node puts several messages into one datagram, its own and those of
+others. When batmand dropped one of them, for example an echo of its own
+message or a duplicate, it also lost all the messages behind it. The same
+happened behind the message of a direct neighbour. In a test with four
+nodes in a row, the first one lost 13 % of the messages of the last one
+with the default interval, and almost half of them with an interval of
+200 ms.
+
+Go on with the next message, as batmand did until its code was cleaned up
+in 2009. A wrong version or a wrong address of the sender still ends the
+whole datagram.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c | 14 +++++++-------
+ 1 file changed, 7 insertions(+), 7 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -933,19 +933,19 @@ int8_t batman(void)
+ 				}
+ 
+ 				debug_output(4, "Drop packet: originator packet from myself (via neighbour) \n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			if (bat_packet->tq == 0) {
+ 				count_real_packets(bat_packet, neigh, if_incoming);
+ 
+ 				debug_output(4, "Drop packet: originator packet with tq is 0 \n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			if (is_my_oldorig) {
+ 				debug_output(4, "Drop packet: ignoring all rebroadcast echos (sender: %s) \n", neigh_str);
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			is_duplicate = count_real_packets(bat_packet, neigh, if_incoming);
+@@ -958,7 +958,7 @@ int8_t batman(void)
+ 			/* drop packet if sender is not a direct neighbor and if we no route towards it */
+ 			if ((bat_packet->orig != neigh) && (orig_neigh_node->router == NULL)) {
+ 				debug_output(4, "Drop packet: OGM via unknown neighbor! \n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			is_bidirectional = isBidirectionalNeigh(orig_node, orig_neigh_node, bat_packet, curr_time, if_incoming);
+@@ -976,18 +976,18 @@ int8_t batman(void)
+ 				schedule_forward_packet(orig_node, bat_packet, neigh, 1, hna_buff_len, if_incoming, curr_time);
+ 
+ 				debug_output(4, "Forward packet: rebroadcast neighbour packet with direct link flag \n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			/* multihop originator */
+ 			if (!is_bidirectional) {
+ 				debug_output(4, "Drop packet: not received via bidirectional link\n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			if (is_duplicate) {
+ 				debug_output(4, "Drop packet: duplicate packet received\n");
+-				goto send_packets;
++				continue;
+ 			}
+ 
+ 			debug_output(4, "Forward packet: rebroadcast originator packet \n");

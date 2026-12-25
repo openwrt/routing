@@ -1,0 +1,652 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 08:09:46 +0100
+Subject: [PATCH] batmand: Notice local networks that come up later
+
+The rules for the local networks were only added when the daemon started
+or became a client. A network that came up afterwards, for example a guest
+wifi, got none. While the tunnel was open, its hosts could not even reach
+the client itself, because its answers went into the tunnel. A network
+that was gone kept its rule, even after the daemon was stopped. When an
+interface had several addresses, only the network of the first one got a
+rule.
+
+Compare the rules with the addresses of the interfaces once per second and
+only change what is different. The main thread does it alone, the control
+thread does not touch the rules anymore. They all have the same priority
+now, because their order does not matter. When the kernel refuses a change
+or its answer gets lost, the daemon tries it again a second later.
+
+The throw route of a network that is gone still stays until the node is no
+client anymore. Without the one for the mesh, the tunnel would carry its
+own packets as soon as the interface of the mesh is down.
+
+A local network that is announced too needs the same throw route for both.
+Keep it as long as one of them needs it.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c            |   1 +
+ hna.c               |  20 +++-
+ hna.h               |   1 +
+ linux/route.c       | 258 +++++++++++++++++++++++++++++++++-----------
+ os.h                |   7 +-
+ posix/init.c        |   8 +-
+ posix/posix.c       |   5 +-
+ posix/unix_socket.c |   7 +-
+ 8 files changed, 229 insertions(+), 78 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -1009,6 +1009,7 @@ send_packets:
+ 			debug_orig();
+ 
+ 			check_inactive_interfaces();
++			update_interface_rules(routing_class > 0);
+ 
+ 			if ( debug_clients.clients_num[4] > 0 ) {
+ 
+--- a/hna.c
++++ b/hna.c
+@@ -299,6 +299,19 @@ void hna_local_print(int sock)
+ 		debug_output(0, "Error - could not unlock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
+ }
+ 
++/* only for the main thread, it changes the list */
++int is_own_hna(uint32_t addr, uint8_t netmask)
++{
++	struct hna_local_entry *hna_local_entry;
++
++	list_for_each_entry(hna_local_entry, &hna_list, list) {
++		if ((hna_local_entry->addr == addr) && (hna_local_entry->netmask == netmask))
++			return 1;
++	}
++
++	return 0;
++}
++
+ unsigned char *hna_local_update_vis_packet(unsigned char *vis_packet, uint16_t *vis_packet_size)
+ {
+ 	struct hna_local_entry *hna_local_entry;
+@@ -328,7 +341,10 @@ void hna_local_update_routes(struct hna_
+ 	add_del_route(hna_local_entry->addr, hna_local_entry->netmask, 0, 0, 0, "unknown", BATMAN_RT_TABLE_NETWORKS, ROUTE_TYPE_THROW, route_action);
+ 	add_del_route(hna_local_entry->addr, hna_local_entry->netmask, 0, 0, 0, "unknown", BATMAN_RT_TABLE_HOSTS, ROUTE_TYPE_THROW, route_action);
+ 	add_del_route(hna_local_entry->addr, hna_local_entry->netmask, 0, 0, 0, "unknown", BATMAN_RT_TABLE_UNREACH, ROUTE_TYPE_THROW, route_action);
+-	add_del_route(hna_local_entry->addr, hna_local_entry->netmask, 0, 0, 0, "unknown", BATMAN_RT_TABLE_TUNNEL, ROUTE_TYPE_THROW, route_action);
++
++	/* update_interface_rules() takes care of it for a local network */
++	if (!is_local_network(hna_local_entry->addr, hna_local_entry->netmask))
++		add_del_route(hna_local_entry->addr, hna_local_entry->netmask, 0, 0, 0, "unknown", BATMAN_RT_TABLE_TUNNEL, ROUTE_TYPE_THROW, route_action);
+ 
+ 	/* do not NAT HNA networks automatically */
+ 	hna_local_update_nat(hna_local_entry->addr, hna_local_entry->netmask, route_action);
+@@ -790,6 +806,8 @@ void hna_free(void)
+ 		debugFree(hna_local_entry, 1705);
+ 	}
+ 
++	INIT_LIST_HEAD_FIRST(hna_list);
++
+ 	if (hna_buff_local != NULL)
+ 		debugFree(hna_buff_local, 1706);
+ 
+--- a/hna.h
++++ b/hna.h
+@@ -77,6 +77,7 @@ void hna_local_task_add_ip(uint32_t ip_a
+ void hna_local_task_add_str(char *hna_string, uint8_t route_action, uint8_t runtime);
+ void hna_local_task_exec(void);
+ void hna_local_print(int sock);
++int is_own_hna(uint32_t addr, uint8_t netmask);
+ 
+ unsigned char *hna_local_update_vis_packet(unsigned char *vis_packet, uint16_t *vis_packet_size);
+ void hna_local_update_routes(struct hna_local_entry *hna_local_entry, int8_t route_action);
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -40,6 +40,7 @@
+ 
+ #include "../os.h"
+ #include "../batman.h"
++#include "../hna.h"
+ 
+ 
+ static const char *route_type_to_string[] = {
+@@ -81,12 +82,12 @@ static const char *rule_type_to_string_s
+ 
+ #include <net/route.h>
+ 
+-void add_del_route(uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t route_action)
++int add_del_route(uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t route_action)
+ {
+ 	struct rtentry route;
+ 	struct sockaddr_in *addr;
+ 	char str1[16], str2[16], str3[16];
+-	int sock;
++	int sock, res;
+ 
+ 	inet_ntop(AF_INET, &dest, str1, sizeof (str1));
+ 	inet_ntop(AF_INET, &router, str2, sizeof (str2));
+@@ -94,12 +95,12 @@ void add_del_route(uint32_t dest, uint8_
+ 
+ 	if (policy_routing_script != NULL) {
+ 		dprintf(policy_routing_pipe, "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
+-		return;
++		return 1;
+ 	}
+ 
+ 	/* ignore non-unicast routes as we can't handle them */
+ 	if (route_type != ROUTE_TYPE_UNICAST)
+-		return;
++		return 1;
+ 
+ 	memset(&route, 0, sizeof (struct rtentry));
+ 	addr = (struct sockaddr_in *)&route.rt_dst;
+@@ -151,21 +152,27 @@ void add_del_route(uint32_t dest, uint8_
+ 
+ 	if ((sock = socket(PF_INET, SOCK_DGRAM, 0)) < 0) {
+ 		debug_output(0, "Error - can't create socket for routing table manipulation: %s\n", strerror(errno));
+-		return;
++		return -1;
+ 	}
+ 
+-	if (ioctl(sock, (route_action == ROUTE_DEL ? SIOCDELRT : SIOCADDRT), &route) < 0)
++	if ((res = ioctl(sock, (route_action == ROUTE_DEL ? SIOCDELRT : SIOCADDRT), &route)) < 0)
+ 		debug_output(0, "Error - can't %s route to %s/%i via %s: %s\n", (route_action == ROUTE_DEL ? "delete" : "add"), str1, netmask, str2, strerror(errno));
+ 
+ 	close(sock);
++	return (res < 0 ? -1 : 1);
++}
++
++int add_del_rule(uint32_t BATMANUNUSED(network), uint8_t BATMANUNUSED(netmask), int8_t BATMANUNUSED(rt_table), uint32_t BATMANUNUSED(prio), const char *BATMANUNUSED(iif), int8_t BATMANUNUSED(rule_type), int8_t BATMANUNUSED(rule_action))
++{
++	return 1;
+ }
+ 
+-void add_del_rule(uint32_t BATMANUNUSED(network), uint8_t BATMANUNUSED(netmask), int8_t BATMANUNUSED(rt_table), uint32_t BATMANUNUSED(prio), const char *BATMANUNUSED(iif), int8_t BATMANUNUSED(rule_type), int8_t BATMANUNUSED(rule_action))
++int is_local_network(uint32_t BATMANUNUSED(addr), uint8_t BATMANUNUSED(netmask))
+ {
+-	return;
++	return 0;
+ }
+ 
+-int add_del_interface_rules(int8_t BATMANUNUSED(rule_action))
++int update_interface_rules(int8_t BATMANUNUSED(active))
+ {
+ 	return 1;
+ }
+@@ -177,10 +184,31 @@ int flush_routes_rules(int8_t BATMANUNUS
+ 
+ #else
+ 
+-void add_del_route(uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t route_action)
++/* the kernel has refused the last change of a rule or a route, or its answer is lost */
++#define UNCONFIRMED 2
++
++/* the network of an interface while this node is a client of a gateway */
++struct local_network {
++	struct list_head list;
++	uint32_t addr;
++	uint8_t netmask;
++	uint8_t found;
++	uint8_t needs_rule;
++	uint8_t has_rule;
++	uint8_t has_route;
++	char dev[IFNAMSIZ];
++};
++
++/* only the main thread uses this list */
++static struct list_head_first local_networks = {
++	(struct list_head *)&local_networks, (struct list_head *)&local_networks
++};
++
++/* returns 1 when the kernel has done it or when there was nothing left to do, otherwise -1 */
++int add_del_route(uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t route_action)
+ {
+-	int netlink_sock;
+-	size_t len;
++	int netlink_sock, error, res = -1;
++	ssize_t len;
+ 	uint32_t my_router;
+ 	char buf[4096], str1[16], str2[16], str3[16];
+ 	struct rtattr *rta;
+@@ -203,7 +231,7 @@ void add_del_route(uint32_t dest, uint8_
+ 
+ 	if (policy_routing_script != NULL) {
+ 		dprintf(policy_routing_pipe, "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
+-		return;
++		return 1;
+ 	}
+ 
+ 	/* adding default route */
+@@ -291,7 +319,7 @@ void add_del_route(uint32_t dest, uint8_
+ 			break;
+ 
+ 		debug_output(0, "Error - unknown route type (add_del_route): %i\n", route_type);
+-		return;
++		return -1;
+ 	}
+ 
+ 	rta = (struct rtattr *)req->buff;
+@@ -323,7 +351,7 @@ void add_del_route(uint32_t dest, uint8_
+ 	if ((netlink_sock = socket(PF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE)) < 0) {
+ 
+ 		debug_output(0, "Error - can't create netlink socket for routing table manipulation: %s\n", strerror(errno));
+-		return;
++		return -1;
+ 
+ 	}
+ 
+@@ -331,7 +359,7 @@ void add_del_route(uint32_t dest, uint8_
+ 
+ 		debug_output(0, "Error - can't send message to kernel via netlink socket for routing table manipulation: %s\n", strerror(errno));
+ 		close(netlink_sock);
+-		return;
++		return -1;
+ 
+ 	}
+ 
+@@ -342,7 +370,9 @@ void add_del_route(uint32_t dest, uint8_
+ 	msg.msg_iovlen = 1;
+ 	msg.msg_control = NULL;
+ 
+-	len = recvmsg(netlink_sock, &msg, 0);
++	if ((len = recvmsg(netlink_sock, &msg, 0)) < 0)
++		debug_output(0, "Error - can't receive the answer of the kernel for routing table manipulation: %s\n", strerror(errno));
++
+ 	nh = (struct nlmsghdr *)buf;
+ 
+ 	while (NLMSG_OK(nh, len)) {
+@@ -350,14 +380,24 @@ void add_del_route(uint32_t dest, uint8_
+ 		if (nh->nlmsg_type == NLMSG_DONE)
+ 			break;
+ 
+-		if (( nh->nlmsg_type == NLMSG_ERROR) && (((struct nlmsgerr*)NLMSG_DATA(nh))->error != 0))
+-			debug_output(0, "Error - can't %s %s to %s/%i via %s (table %i): %s\n", (route_action == ROUTE_DEL ? "delete" : "add"), route_type_to_string[route_type], str1, netmask, str2, rt_table, strerror(-((struct nlmsgerr*)NLMSG_DATA(nh))->error));
++		if (nh->nlmsg_type == NLMSG_ERROR) {
++
++			error = -((struct nlmsgerr*)NLMSG_DATA(nh))->error;
++
++			if (error != 0)
++				debug_output(0, "Error - can't %s %s to %s/%i via %s (table %i): %s\n", (route_action == ROUTE_DEL ? "delete" : "add"), route_type_to_string[route_type], str1, netmask, str2, rt_table, strerror(error));
++
++			if ((error == 0) || (error == (route_action == ROUTE_DEL ? ESRCH : EEXIST)))
++				res = 1;
++
++		}
+ 
+ 		nh = NLMSG_NEXT(nh, len);
+ 
+ 	}
+ 
+ 	close(netlink_sock);
++	return res;
+ }
+ 
+ /***
+@@ -366,10 +406,10 @@ void add_del_route(uint32_t dest, uint8_
+  *
+  ***/
+ 
+-void add_del_rule(uint32_t network, uint8_t netmask, int8_t rt_table, uint32_t prio, const char *iif, int8_t rule_type, int8_t rule_action)
++int add_del_rule(uint32_t network, uint8_t netmask, int8_t rt_table, uint32_t prio, const char *iif, int8_t rule_type, int8_t rule_action)
+ {
+-	int netlink_sock;
+-	size_t len;
++	int netlink_sock, error, res = -1;
++	ssize_t len;
+ 	char buf[4096], str1[16];
+ 	struct rtattr *rta;
+ 	struct sockaddr_nl nladdr;
+@@ -390,7 +430,7 @@ void add_del_rule(uint32_t network, uint
+ 
+ 	if (policy_routing_script != NULL) {
+ 		dprintf(policy_routing_pipe, "RULE %s %s %s %i %s %s %u %s %i\n", (rule_action == RULE_DEL ? "del" : "add"), rule_type_to_string[rule_type], str1, netmask, "unused", "unused", prio, iif, rt_table);
+-		return;
++		return 1;
+ 	}
+ 
+ 
+@@ -458,7 +498,7 @@ void add_del_rule(uint32_t network, uint
+ 		break;
+ 	default:
+ 		debug_output(0, "Error - unknown rule type (add_del_rule): %i\n", rule_type);
+-		return;
++		return -1;
+ 	}
+ 
+ 	if (prio != 0) {
+@@ -472,7 +512,7 @@ void add_del_rule(uint32_t network, uint
+ 	if ((netlink_sock = socket(PF_NETLINK, SOCK_DGRAM, NETLINK_ROUTE)) < 0) {
+ 
+ 		debug_output(0, "Error - can't create netlink socket for routing rule manipulation: %s\n", strerror(errno));
+-		return;
++		return -1;
+ 
+ 	}
+ 
+@@ -481,7 +521,7 @@ void add_del_rule(uint32_t network, uint
+ 
+ 		debug_output( 0, "Error - can't send message to kernel via netlink socket for routing rule manipulation: %s\n", strerror(errno));
+ 		close(netlink_sock);
+-		return;
++		return -1;
+ 
+ 	}
+ 
+@@ -492,7 +532,9 @@ void add_del_rule(uint32_t network, uint
+ 	msg.msg_iovlen = 1;
+ 	msg.msg_control = NULL;
+ 
+-	len = recvmsg(netlink_sock, &msg, 0);
++	if ((len = recvmsg(netlink_sock, &msg, 0)) < 0)
++		debug_output(0, "Error - can't receive the answer of the kernel for routing rule manipulation: %s\n", strerror(errno));
++
+ 	nh = (struct nlmsghdr *)buf;
+ 
+ 	while (NLMSG_OK(nh, len)) {
+@@ -500,11 +542,15 @@ void add_del_rule(uint32_t network, uint
+ 		if (nh->nlmsg_type == NLMSG_DONE)
+ 			break;
+ 
+-		if ((nh->nlmsg_type == NLMSG_ERROR) && (((struct nlmsgerr*)NLMSG_DATA(nh))->error != 0)) {
++		if (nh->nlmsg_type == NLMSG_ERROR) {
+ 
+-			inet_ntop(AF_INET, &network, str1, sizeof (str1));
++			error = -((struct nlmsgerr*)NLMSG_DATA(nh))->error;
+ 
+-			debug_output(0, "Error - can't %s rule %s %s/%i: %s\n", (rule_action == RULE_DEL ? "delete" : "add"), rule_type_to_string_script[rule_type], str1, netmask, strerror(-((struct nlmsgerr*)NLMSG_DATA(nh))->error));
++			if (error != 0)
++				debug_output(0, "Error - can't %s rule %s %s/%i: %s\n", (rule_action == RULE_DEL ? "delete" : "add"), rule_type_to_string_script[rule_type], str1, netmask, strerror(error));
++
++			if ((error == 0) || (error == (rule_action == RULE_DEL ? ENOENT : EEXIST)))
++				res = 1;
+ 
+ 		}
+ 
+@@ -513,24 +559,56 @@ void add_del_rule(uint32_t network, uint
+ 	}
+ 
+ 	close(netlink_sock);
++	return res;
++}
++
++static struct local_network *get_local_network(uint32_t addr, uint8_t netmask)
++{
++	struct local_network *network;
++
++	list_for_each_entry(network, &local_networks, list) {
++		if ((network->addr == addr) && (network->netmask == netmask))
++			return network;
++	}
++
++	return NULL;
+ }
+ 
+-int add_del_interface_rules(int8_t rule_action)
++/* is there a route that belongs to a local network */
++int is_local_network(uint32_t addr, uint8_t netmask)
++{
++	struct local_network *network = get_local_network(addr, netmask);
++
++	return ((network != NULL) && (network->has_route == 1));
++}
++
++static int add_del_network_route(struct local_network *network, int8_t route_action)
++{
++	/* an announced network has the same route */
++	if (is_own_hna(network->addr, network->netmask))
++		return 1;
++
++	return add_del_route(network->addr, network->netmask, 0, 0, 0, network->dev, BATMAN_RT_TABLE_TUNNEL, ROUTE_TYPE_THROW, route_action);
++}
++
++/* marks the networks that are there and adds the new ones to the list */
++static int find_local_networks(void)
+ {
+ 	int32_t tmp_fd;
+ 	uint32_t addr, netaddr;
+ 	int len;
+-	uint8_t netmask, if_count = 1;
++	uint8_t netmask;
+ 	char *buf, *buf_ptr;
+ 	struct ifconf ifc;
+ 	struct ifreq *ifr, ifr_tmp;
+ 	struct batman_if *batman_if;
++	struct local_network *network;
+ 
+ 
+ 	tmp_fd = socket(AF_INET, SOCK_DGRAM, 0);
+ 
+ 	if (tmp_fd < 0) {
+-		debug_output(0, "Error - can't %s interface rules (udp socket): %s\n", (rule_action == RULE_DEL ? "delete" : "add"), strerror(errno));
++		debug_output(0, "Error - can't update interface rules (udp socket): %s\n", strerror(errno));
+ 		return -1;
+ 	}
+ 
+@@ -545,7 +623,7 @@ int add_del_interface_rules(int8_t rule_
+ 
+ 		if (ioctl(tmp_fd, SIOCGIFCONF, &ifc) < 0) {
+ 
+-			debug_output(0, "Error - can't %s interface rules (SIOCGIFCONF): %s\n", (rule_action == RULE_DEL ? "delete" : "add"), strerror(errno));
++			debug_output(0, "Error - can't update interface rules (SIOCGIFCONF): %s\n", strerror(errno));
+ 			close(tmp_fd);
+ 			debugFree(buf, 1606);
+ 			return -1;
+@@ -574,56 +652,116 @@ int add_del_interface_rules(int8_t rule_
+ 		if (strncmp(ifr->ifr_name, "gate", 4) == 0)
+ 			continue;
+ 
+-		memset(&ifr_tmp, 0, sizeof (struct ifreq));
+-		strncpy(ifr_tmp.ifr_name, ifr->ifr_name, IFNAMSIZ - 1);
+-
+-		if (ioctl(tmp_fd, SIOCGIFFLAGS, &ifr_tmp ) < 0) {
++		/* an interface can have several addresses, with this one the kernel returns its netmask */
++		ifr_tmp = *ifr;
++		addr = ((struct sockaddr_in *)&ifr->ifr_addr)->sin_addr.s_addr;
+ 
+-			debug_output(0, "Error - can't get flags of interface %s (interface rules): %s\n", ifr->ifr_name, strerror(errno));
++		if (ioctl(tmp_fd, SIOCGIFNETMASK, &ifr_tmp) < 0)
+ 			continue;
+ 
+-		}
++		netaddr = (((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr & addr);
++		netmask = bit_count(((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr);
++
++		/* if the address is gone by now, that was the netmask of another one */
++		ifr_tmp = *ifr;
++
++		if ((ioctl(tmp_fd, SIOCGIFADDR, &ifr_tmp) < 0) || (((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr != addr))
++			continue;
+ 
+ 		/* ignore if not up, the link may come later */
+-		if (!(ifr_tmp.ifr_flags & IFF_UP))
++		if ((ioctl(tmp_fd, SIOCGIFFLAGS, &ifr_tmp) < 0) || (!(ifr_tmp.ifr_flags & IFF_UP)))
+ 			continue;
+ 
++		network = get_local_network(netaddr, netmask);
+ 
+-		if (ioctl(tmp_fd, SIOCGIFADDR, &ifr_tmp) < 0) {
++		if (network == NULL) {
+ 
+-			debug_output(0, "Error - can't get IP address of interface %s (interface rules): %s\n", ifr->ifr_name, strerror(errno));
+-			continue;
++			network = debugMalloc(sizeof(struct local_network), 602);
++			memset(network, 0, sizeof(struct local_network));
++			INIT_LIST_HEAD(&network->list);
++
++			network->addr = netaddr;
++			network->netmask = netmask;
++			strncpy(network->dev, ifr->ifr_name, IFNAMSIZ - 1);
++
++			list_add_tail(&network->list, &local_networks);
+ 
+ 		}
+ 
+-		addr = ((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr;
++		network->found = 1;
+ 
+-		if (ioctl(tmp_fd, SIOCGIFNETMASK, &ifr_tmp) < 0) {
++		if (!is_batman_if(ifr->ifr_name, &batman_if))
++			network->needs_rule = 1;
+ 
+-			debug_output(0, "Error - can't get netmask address of interface %s (interface rules): %s\n", ifr->ifr_name, strerror(errno));
+-			continue;
++	}
+ 
+-		}
++	close(tmp_fd);
++	debugFree(buf, 1605);
+ 
+-		netaddr = (((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr & addr);
+-		netmask = bit_count(((struct sockaddr_in *)&ifr_tmp.ifr_addr)->sin_addr.s_addr);
++	return 1;
++}
+ 
+-		add_del_route(netaddr, netmask, 0, 0, 0, ifr->ifr_name, BATMAN_RT_TABLE_TUNNEL, ROUTE_TYPE_THROW, rule_action);
++/***
++ *
++ * A client of a gateway has a rule for every local network, so that its hosts
++ * use the tunnel, and a throw route that keeps the packets to this network out
++ * of the tunnel. The networks can change at any time, so the main thread calls
++ * this once per second. What the kernel has not confirmed is tried again then.
++ * When active is 0, all of them are removed.
++ *
++ * The route of a network that is gone stays as long as this node is a client.
++ * Without the one for the mesh, the tunnel would carry its own packets as soon
++ * as the interface is down. On the other hand, this network can't be reached
++ * through the tunnel, even if it is somewhere else now.
++ *
++ ***/
+ 
+-		if (is_batman_if(ifr->ifr_name, &batman_if))
+-			continue;
++int update_interface_rules(int8_t active)
++{
++	static int8_t has_own_rule = 0;
++	struct list_head *list_pos, *list_pos_tmp, *prev_list_head;
++	struct local_network *network;
++	uint8_t needs_route;
++
++
++	list_for_each_entry(network, &local_networks, list)
++		network->found = network->needs_rule = 0;
++
++	if ((active) && (find_local_networks() < 0))
++		return -1;
++
++	prev_list_head = (struct list_head *)&local_networks;
+ 
+-		add_del_rule(netaddr, netmask, BATMAN_RT_TABLE_TUNNEL, (rule_action == RULE_DEL ? 0 : BATMAN_RT_PRIO_TUNNEL + if_count), 0, RULE_TYPE_SRC, rule_action);
++	list_for_each_safe(list_pos, list_pos_tmp, &local_networks) {
+ 
+-		if (strncmp( ifr->ifr_name, "lo", IFNAMSIZ - 1) == 0)
+-			add_del_rule(0, 0, BATMAN_RT_TABLE_TUNNEL, BATMAN_RT_PRIO_TUNNEL, "lo\0 ", RULE_TYPE_IIF, rule_action);
++		network = list_entry(list_pos, struct local_network, list);
+ 
+-		if_count++;
++		/* a network with only one address has no hosts, and a dial-up connection leaves a new one behind every time */
++		needs_route = ((network->found) || ((active) && (network->netmask < 32)));
++
++		if ((needs_route) && (network->has_route != 1))
++			network->has_route = (add_del_network_route(network, ROUTE_ADD) > 0 ? 1 : UNCONFIRMED);
++
++		if (network->has_rule != network->needs_rule)
++			network->has_rule = (add_del_rule(network->addr, network->netmask, BATMAN_RT_TABLE_TUNNEL, BATMAN_RT_PRIO_TUNNEL + 1, 0, RULE_TYPE_SRC, (network->needs_rule ? RULE_ADD : RULE_DEL)) > 0 ? network->needs_rule : UNCONFIRMED);
++
++		/* the route is needed as long as there is a rule */
++		if ((!needs_route) && (!network->has_rule) && (network->has_route))
++			network->has_route = (add_del_network_route(network, ROUTE_DEL) > 0 ? 0 : UNCONFIRMED);
++
++		if ((needs_route) || (network->has_rule) || (network->has_route)) {
++			prev_list_head = list_pos;
++			continue;
++		}
++
++		list_del(prev_list_head, list_pos, &local_networks);
++		debugFree(network, 1602);
+ 
+ 	}
+ 
+-	close(tmp_fd);
+-	debugFree(buf, 1605);
++	/* the packets of this node itself use the tunnel too */
++	if (has_own_rule != active)
++		has_own_rule = (add_del_rule(0, 0, BATMAN_RT_TABLE_TUNNEL, BATMAN_RT_PRIO_TUNNEL, "lo\0 ", RULE_TYPE_IIF, (active ? RULE_ADD : RULE_DEL)) > 0 ? active : UNCONFIRMED);
+ 
+ 	return 1;
+ }
+--- a/os.h
++++ b/os.h
+@@ -50,9 +50,10 @@ void segmentation_fault(int32_t sig);
+ void restore_and_exit(void) NO_RETURN;
+ 
+ /* route.c */
+-void add_del_route( uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t del );
+-void add_del_rule( uint32_t network, uint8_t netmask, int8_t rt_table, uint32_t prio, const char *iif, int8_t dst_rule, int8_t del );
+-int add_del_interface_rules( int8_t del );
++int add_del_route( uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t del );
++int add_del_rule( uint32_t network, uint8_t netmask, int8_t rt_table, uint32_t prio, const char *iif, int8_t dst_rule, int8_t del );
++int is_local_network(uint32_t addr, uint8_t netmask);
++int update_interface_rules(int8_t active);
+ int flush_routes_rules( int8_t rt_table );
+ 
+ /* tun.c */
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -536,11 +536,9 @@ void apply_init_args( int argc, char *ar
+ 		/* add unreachable routing table entry */
+ 		add_del_route(0, 0, 0, 0, 0, "unknown", BATMAN_RT_TABLE_UNREACH, ROUTE_TYPE_UNREACHABLE, ROUTE_ADD);
+ 
+-		if (routing_class > 0) {
+-			if (add_del_interface_rules(RULE_ADD) < 0) {
+-				restore_defaults();
+-				exit(EXIT_FAILURE);
+-			}
++		if (update_interface_rules(routing_class > 0) < 0) {
++			restore_defaults();
++			exit(EXIT_FAILURE);
+ 		}
+ 
+ 		memset(&vis_if, 0, sizeof(vis_if));
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -595,7 +595,7 @@ void del_gw_interface(void)
+ 	}
+ }
+ 
+-/* the control thread changes the gateway and the rules too, so it has to end before they are removed */
++/* the control thread changes the gateway too, so it has to end before everything is removed */
+ static void stop_control_thread(void)
+ {
+ 	stop = 1;
+@@ -621,8 +621,7 @@ void restore_defaults(void) {
+ 
+ 	stop_control_thread();
+ 
+-	if ( routing_class > 0 )
+-		add_del_interface_rules(RULE_DEL);
++	update_interface_rules(0);
+ 
+ 	list_for_each( if_pos, &if_list ) {
+ 
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -327,7 +327,6 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 										if ( ( gateway_class > 0 ) && ( routing_class > 0 ) ) {
+ 
+-											add_del_interface_rules(RULE_DEL);
+ 											routing_class = 0;
+ 											request_new_gateway();
+ 
+@@ -370,11 +369,7 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 											if (tmp_unix_value > 0)
+ 												gateway_class = 0;
+ 
+-											if ((tmp_unix_value > 0) && (routing_class == 0))
+-												add_del_interface_rules(RULE_ADD);
+-											else if ((tmp_unix_value == 0) && (routing_class > 0))
+-												add_del_interface_rules(RULE_DEL);
+-
++											/* the main thread adds or removes the interface rules */
+ 											routing_class = tmp_unix_value;
+ 											request_new_gateway();
+ 

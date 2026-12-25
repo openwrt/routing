@@ -1,0 +1,91 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 01:53:55 +0100
+Subject: [PATCH] vis: Wait for the TCP clients before the end
+
+vis freed all graphs when it ended, although the threads of its clients
+could still be sending them. These threads also slept for up to five
+seconds and master() for three. Sleep in short steps, wait for the clients
+and leave the graphs alone if a client does not end in time.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 23 +++++++++++++++++++----
+ 1 file changed, 19 insertions(+), 4 deletions(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -64,7 +64,7 @@ static pthread_mutex_t buffer_mutex = PT
+ static int32_t tcp_clients = 0;
+ static pthread_mutex_t tcp_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
+-static int8_t stop;
++static volatile sig_atomic_t stop;
+ uint8_t debug_level = 0;
+ static int no_detach = 0;
+ 
+@@ -130,6 +130,14 @@ int8_t is_aborted() {
+ 	return stop != 0;
+ }
+ 
++/* sleeps in short steps, so that vis does not need long to end */
++static void sleep_while_running( int seconds ) {
++
++	while ( seconds-- > 0 && !is_aborted() )
++		sleep(1);
++
++}
++
+ /* changes the number of TCP clients and returns it */
+ static int32_t count_tcp_clients( int32_t change ) {
+ 
+@@ -173,6 +181,7 @@ void restore_defaults() {
+ 
+ 	struct vis_if *vis_if;
+ 	struct list_head *list_pos, *list_pos_tmp;
++	int i;
+ 
+ 	if ( udp_server_thread != 0 )
+ 		pthread_join( udp_server_thread, NULL );
+@@ -180,6 +189,10 @@ void restore_defaults() {
+ 	if ( master_thread != 0 )
+ 		pthread_join( master_thread, NULL );
+ 
++	/* the threads of the TCP clients see within a second that vis ends */
++	for ( i = 0; i < 20 && count_tcp_clients( 0 ) > 0; i++ )
++		usleep( 100000 );
++
+ 	list_for_each_safe( list_pos, list_pos_tmp, &vis_if_list ) {
+ 
+ 		vis_if = list_entry( list_pos, struct vis_if, list );
+@@ -206,7 +219,9 @@ void restore_defaults() {
+ 	clean_node_hash();
+ 	hash_destroy( node_hash );
+ 
+-	clean_buffer();
++	/* never free a graph that is still being sent */
++	if ( count_tcp_clients( 0 ) == 0 )
++		clean_buffer();
+ 
+ }
+ 
+@@ -731,7 +746,7 @@ void *tcp_server( void *arg ) {
+ 
+ 		}
+ 
+-		sleep(5);
++		sleep_while_running(5);
+ 
+ 	}
+ 
+@@ -867,7 +882,7 @@ void *master() {
+ 
+ 		pthread_mutex_unlock( &buffer_mutex );
+ 
+-		sleep(3);
++		sleep_while_running(3);
+ 
+ 	}
+ 

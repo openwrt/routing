@@ -1,0 +1,29 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:51:05 +0100
+Subject: [PATCH] proxy: don't use a route that was not found
+
+With an 'auto' rule and no matching route in the list, ndppd used an
+empty pointer and the exception ended it. The list is always empty
+right after the start.
+
+This is not upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/proxy.cc | 4 +++-
+ 1 file changed, 3 insertions(+), 1 deletion(-)
+
+--- a/src/proxy.cc
++++ b/src/proxy.cc
+@@ -122,7 +122,9 @@ ptr<session> proxy::find_or_create_sessi
+             if (ru->is_auto()) {
+                 ptr<route> rt = route::find(taddr);
+ 
+-                if (rt->ifname() == _ifa->name()) {
++                if (!rt) {
++                    logger::debug() << "no route to " << taddr;
++                } else if (rt->ifname() == _ifa->name()) {
+                     logger::debug() << "skipping route since it's using interface " << rt->ifname();
+                 } else {
+                     ptr<iface> ifa = rt->ifa();

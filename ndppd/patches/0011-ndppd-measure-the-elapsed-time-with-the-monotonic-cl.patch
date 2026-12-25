@@ -1,0 +1,72 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:27:58 +0100
+Subject: [PATCH] ndppd: measure the elapsed time with the monotonic clock
+
+A step of the system time went into all timers, and a large one could
+stop them for weeks.
+
+This is not upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/ndppd.cc | 26 ++++++++++++++------------
+ 1 file changed, 14 insertions(+), 12 deletions(-)
+
+--- a/src/ndppd.cc
++++ b/src/ndppd.cc
+@@ -22,7 +22,7 @@
+ #include <memory>
+ 
+ #include <getopt.h>
+-#include <sys/time.h>
++#include <time.h>
+ 
+ #include <sys/stat.h>
+ #include <sys/types.h>
+@@ -282,6 +282,15 @@ static bool configure(ptr<conf>& cf)
+     return true;
+ }
+ 
++// Milliseconds on a clock that does not follow changes of the date
++static long long uptime_ms()
++{
++    struct timespec ts;
++
++    clock_gettime(CLOCK_MONOTONIC, &ts);
++    return ts.tv_sec * 1000LL + ts.tv_nsec / 1000000;
++}
++
+ static bool running = true;
+ 
+ static void exit_ndppd(int sig)
+@@ -370,9 +379,7 @@ int main(int argc, char* argv[], char* e
+ 
+     // Time stuff.
+ 
+-    struct timeval t1, t2;
+-
+-    gettimeofday(&t1, 0);
++    long long t1 = uptime_ms();
+ 
+ #ifdef WITH_ND_NETLINK
+     netlink_setup();
+@@ -386,15 +393,10 @@ int main(int argc, char* argv[], char* e
+             break;
+         }
+ 
+-        int elapsed_time;
+-        gettimeofday(&t2, 0);
+-
+-        elapsed_time =
+-            ((t2.tv_sec  - t1.tv_sec)*   1000) +
+-            ((t2.tv_usec - t1.tv_usec) / 1000);
++        long long t2 = uptime_ms();
++        int elapsed_time = t2 - t1;
+ 
+-        t1.tv_sec  = t2.tv_sec;
+-        t1.tv_usec = t2.tv_usec;
++        t1 = t2;
+ 
+         if (rule::any_auto())
+             route::update(elapsed_time);

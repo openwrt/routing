@@ -1,0 +1,36 @@
+From 13473e5259f64d394f3ce8390cd11804b5f9e145 Mon Sep 17 00:00:00 2001
+From: root <root@nathan.nehmer.net>
+Date: Sat, 20 Oct 2018 10:53:29 +0200
+Subject: [PATCH] Fix issue #39, configure interfaces after daemonization
+
+Otherwise the interfaces lose the ALLMULTI flag, because the parent
+restores their old flags when it exits. With -d a missing interface is
+now only reported in the log.
+
+https://github.com/DanielAdolfsson/ndppd/commit/13473e5259f64d394f3ce8390cd11804b5f9e145
+---
+ src/ndppd.cc | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+--- a/src/ndppd.cc
++++ b/src/ndppd.cc
+@@ -351,9 +351,6 @@ int main(int argc, char* argv[], char* e
+     if (cf.is_null())
+         return -1;
+ 
+-    if (!configure(cf))
+-        return -1;
+-
+     if (daemon) {
+         logger::syslog(true);
+ 
+@@ -361,6 +358,9 @@ int main(int argc, char* argv[], char* e
+             return 1;
+     }
+ 
++    if (!configure(cf))
++        return -1;
++
+     if (!pidfile.empty()) {
+         std::ofstream pf;
+         pf.open(pidfile.c_str(), std::ios::out | std::ios::trunc);

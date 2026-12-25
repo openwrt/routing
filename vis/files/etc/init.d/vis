@@ -8,7 +8,6 @@ STATE_DIR=/var/run/vis
 log_once() {
 	grep -qsxF "$2" "$STATE_DIR/.messages" && return
 
-	mkdir -p "$STATE_DIR"
 	echo "$2" >> "$STATE_DIR/.messages"
 	logger -t vis -p "daemon.$1" "$2"
 }
@@ -29,7 +28,6 @@ get_device() {
 	done
 	[ -n "$addr" ] || return 1
 
-	mkdir -p "$STATE_DIR"
 	# only the index and the address matter, vis does not use the netmask
 	set -- $addr
 	echo "$device ${1%:} ${4%/*}" > "$STATE_DIR/$name"
@@ -81,12 +79,22 @@ vis_start() {
 start_service() {
 	. /lib/functions/network.sh
 
+	# exists until the service is stopped
+	mkdir -p "$STATE_DIR"
+
 	config_load "vis"
 	config_foreach vis_start vis
 }
 
 stop_service() {
 	rm -rf "$STATE_DIR"
+}
+
+reload_service() {
+	# procd runs a delayed reload even when the service was stopped meanwhile
+	[ -d "$STATE_DIR" ] || return 0
+
+	start
 }
 
 service_triggers() {

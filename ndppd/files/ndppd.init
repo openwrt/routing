@@ -91,8 +91,8 @@ start_service() {
 		return 0
 	}
 
-	# procd starts ndppd again when one of these devices appears or has
-	# another index
+	# ndppd leaves out a device that is missing. procd starts it again when
+	# the device is there, or when it has another index.
 	procd_open_instance
 	procd_set_param command /usr/sbin/ndppd
 	procd_set_param file "$CONF"

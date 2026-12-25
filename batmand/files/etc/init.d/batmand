@@ -72,6 +72,7 @@ get_device() {
 
 batmand_start() {
 	local config="$1"
+	local enabled
 	local interface
 	local hnas
 	local hna
@@ -95,6 +96,9 @@ batmand_start() {
 		log_once warn "Section $config is ignored, only the section general is used"
 		return 1
 	fi
+
+	config_get_bool enabled "$config" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
 
 	config_get interface "$config" interface
 	if [ -z "$interface" ]; then
@@ -185,7 +189,7 @@ start_service() {
 	config_load "batmand"
 	config_foreach batmand_start batmand
 
-	# nothing can change without an interface
+	# without an interface, or when it is not enabled, nothing is started
 	if [ -z "$interfaces" ]; then
 		rm -rf "$STATE_DIR"
 		return

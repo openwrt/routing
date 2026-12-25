@@ -1,0 +1,68 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:26:15 +0100
+Subject: [PATCH] vis: Fix option parsing
+
+With a debug level above 1 vis crashed after the error message, because
+the cleanup followed a list that did not exist yet. Two flags in one
+argument, like -jD, were counted as two arguments and vis did not find
+the interface behind them.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 16 +++++++++-------
+ 1 file changed, 9 insertions(+), 7 deletions(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -895,8 +895,7 @@ void print_usage() {
+ int main( int argc, char **argv ) {
+ 
+ 	char ip_str[ADDR_STR_LEN];
+-	int max_sock = 0, optchar, on = 1, debug_level_max = 1;
+-	uint8_t found_args = 1;
++	int max_sock = 0, optchar, on = 1, debug_level_max = 1, found_args;
+ 	struct ifreq int_req;
+ 	struct vis_if *vis_if;
+ 	struct list_head *list_pos;
+@@ -919,10 +918,14 @@ int main( int argc, char **argv ) {
+ 
+ 				}
+ 
+-				if ( debug_level > debug_level_max )
+-					exit_error( "Invalid debug level: %i\nDebug level has to be between 0 and %i.\n", debug_level, debug_level_max );
++				/* exit_error() cleans up lists that are not set up yet */
++				if ( debug_level > debug_level_max ) {
++
++					printf( "Invalid debug level: %i\nDebug level has to be between 0 and %i.\n", debug_level, debug_level_max );
++					exit(EXIT_FAILURE);
++
++				}
+ 
+-				found_args += ( ( *((char*)( optarg - 1)) == optchar ) ? 1 : 2 );
+ 				break;
+ 
+ 			case 'h':
+@@ -937,12 +940,10 @@ int main( int argc, char **argv ) {
+ 
+ 			case 'j':
+ 				selected_formats |= json;
+-				found_args++;
+ 				break;
+ 
+ 			case 'D':
+ 				no_detach = 1;
+-				found_args++;
+ 				break;
+ 
+ 			default:
+@@ -954,6 +955,7 @@ int main( int argc, char **argv ) {
+ 
+ 	}
+ 
++	found_args = optind;
+ 	stop = 0;
+ 
+ 	signal( SIGINT, handler );

@@ -1,0 +1,195 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 01:53:14 +0100
+Subject: [PATCH] vis: Don't free a graph that a client still uses
+
+master() replaces the graph every three seconds and frees the old ones,
+while each client has its own thread. Nothing protected the step between
+reading the pointer and counting the client, so a client could count
+itself in a graph that was already gone. When the graph was replaced
+during a write, one graph was counted as used and another one as released,
+and the first one and all after it were never freed again.
+
+Use one mutex for the pointers and the counters. A graph now has a number,
+because a new one can get the address of one that was freed, and a client
+then skipped it.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 88 +++++++++++++++++++++++++++++++++++++++++------------------
+ vis.h |  4 +--
+ 2 files changed, 63 insertions(+), 29 deletions(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -56,6 +56,9 @@ buffer_t *current = NULL;
+ buffer_t *first = NULL;
+ buffer_t *fillme = NULL;
+ 
++/* protects current, first and the counter and next of every buffer */
++static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static int8_t stop;
+ uint8_t debug_level = 0;
+ static int no_detach = 0;
+@@ -578,39 +581,66 @@ void write_data_in_buffer() {
+ 
+ 
+ 
++/* returns the newest graph unless it is the one with this number, master() keeps it until release_buffer() */
++static buffer_t *hold_buffer( uint32_t last_number ) {
++
++	buffer_t *buffer = NULL;
++
++	pthread_mutex_lock( &buffer_mutex );
++
++	if ( current != NULL && current->number != last_number ) {
++
++		buffer = current;
++		buffer->counter++;
++
++	}
++
++	pthread_mutex_unlock( &buffer_mutex );
++
++	return buffer;
++
++}
++
++
++
++static void release_buffer( buffer_t *buffer ) {
++
++	pthread_mutex_lock( &buffer_mutex );
++	buffer->counter--;
++	pthread_mutex_unlock( &buffer_mutex );
++
++}
++
++
++
+ void *tcp_server( void *arg ) {
+ 
+ 	struct thread_data *thread_data = ((struct thread_data*) arg);
+-	buffer_t *last_send = NULL;
+-	size_t ret;
++	buffer_t *buffer;
++	uint32_t last_number = 0;
++	size_t ret, len;
+ 	char* send_buffer = NULL;
+ 
+ 	while ( !is_aborted() ) {
+ 
+-		if ( current != NULL && current != last_send ) {
++		buffer = hold_buffer( last_number );
+ 
+-			pthread_mutex_lock( &current->mutex );
+-			current->counter = current->counter == -1 ? 1 : current->counter + 1;
+-			pthread_mutex_unlock( &current->mutex );
++		if ( buffer != NULL ) {
+ 
+ 			if (thread_data->format == dot_draw) {
+-				send_buffer = current->dot_buffer;
++				send_buffer = buffer->dot_buffer;
+ 			} else {
+-				send_buffer = current->json_buffer;
++				send_buffer = buffer->json_buffer;
+ 			}
+ 
+-			ret = write( thread_data->socket, send_buffer, strlen( send_buffer ) );
+-			if( ret != strlen( send_buffer ) || (thread_data->format == json) )
+-			{
+-				pthread_mutex_lock( &current->mutex );
+-				current->counter--;
+-				pthread_mutex_unlock( &current->mutex );
++			len = strlen( send_buffer );
++			ret = write( thread_data->socket, send_buffer, len );
++
++			last_number = buffer->number;
++			release_buffer( buffer );
++
++			if ( ret != len || (thread_data->format == json) )
+ 				break;
+-			}
+-			pthread_mutex_lock( &current->mutex );
+-			current->counter--;
+-			pthread_mutex_unlock( &current->mutex );
+-			last_send = current;
+ 
+ 		}
+ 
+@@ -663,6 +693,7 @@ void create_tcp_server ( int32_t socket,
+ void *master() {
+ 
+ 	buffer_t *new, *tmp;
++	uint32_t number = 0;
+ 	char dot_begin [] = "digraph topology\n{\n";
+ 	char dot_end   [] = "}\n";
+ 	char json_begin[] = "HTTP/1.0 200 OK\nContent-type: application/json\n\n[\n";
+@@ -670,25 +701,24 @@ void *master() {
+ 
+ 	while ( !is_aborted() ) {
+ 
+-		tmp = first;
++		pthread_mutex_lock( &buffer_mutex );
+ 
+-		while ( tmp != NULL ) {
+-
+-			if ( tmp->counter > 0 || tmp == current )
+-				break;
++		while ( first != current && first->counter == 0 ) {
+ 
++			tmp = first;
+ 			first = tmp->next;
+ 			debugFree( tmp->dot_buffer, 2012 );
+ 			debugFree( tmp->json_buffer, 2019 );
+ 			debugFree( tmp, 2013 );
+-			tmp = first;
+ 
+ 		}
+ 
++		pthread_mutex_unlock( &buffer_mutex );
++
+ 		new = debugMalloc( sizeof(buffer_t), 1000 );
+-		new->counter = -1;
++		new->counter = 0;
++		new->number = ++number;
+ 		new->next = NULL;
+-		pthread_mutex_init( &new->mutex, NULL );
+ 
+ 		new->dot_buffer = (char *)debugMalloc( strlen( dot_begin ) + 1, 1001 );
+ 		memset( new->dot_buffer, 0, strlen( dot_begin ) );
+@@ -710,6 +740,8 @@ void *master() {
+ 		new->json_buffer = (char *)debugRealloc( new->json_buffer, strlen( new->json_buffer ) + strlen( json_end ) + 1, 507 );
+ 		strncat( new->json_buffer, json_end, strlen( json_end ) );
+ 
++		pthread_mutex_lock( &buffer_mutex );
++
+ 		if ( first == NULL )
+ 			first = new;
+ 		else
+@@ -717,6 +749,8 @@ void *master() {
+ 
+ 		current = new;
+ 
++		pthread_mutex_unlock( &buffer_mutex );
++
+ 		sleep(3);
+ 
+ 	}
+--- a/vis.h
++++ b/vis.h
+@@ -111,9 +111,9 @@ struct secif_lst {
+ typedef struct _buffer {
+ 	char *dot_buffer;
+ 	char *json_buffer;
+-	int counter;
++	int counter;		/* clients that are reading it */
++	uint32_t number;
+ 	struct _buffer *next;
+-	pthread_mutex_t mutex;
+ } buffer_t;
+ 
+ struct vis_if {

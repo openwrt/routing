@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 08:33:15 +0100
+Subject: [PATCH] batmand: Fix the rules for local networks on 64 bit systems
+
+add_del_interface_rules() goes through the list of the interfaces in
+steps of 32 bytes, but on 64 bit systems an entry has 40 bytes. So it
+skipped most of them. A gateway client did not send the traffic of its
+LAN through the tunnel then. The hosts there could not even reach the
+client itself, because its answers went into the tunnel.
+
+Use the real size of an entry.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/route.c | 3 +--
+ 1 file changed, 1 insertion(+), 2 deletions(-)
+
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -562,10 +562,9 @@ int add_del_interface_rules(int8_t rule_
+ 
+ 	}
+ 
+-	for (buf_ptr = buf; buf_ptr < buf + ifc.ifc_len;) {
++	for (buf_ptr = buf; buf_ptr < buf + ifc.ifc_len; buf_ptr += sizeof(struct ifreq)) {
+ 
+ 		ifr = (struct ifreq *)buf_ptr;
+-		buf_ptr += (ifr->ifr_addr.sa_family == AF_INET6 ? sizeof(struct sockaddr_in6) : sizeof(struct sockaddr)) + sizeof(ifr->ifr_name);
+ 
+ 		/* ignore if not IPv4 interface */
+ 		if (ifr->ifr_addr.sa_family != AF_INET)

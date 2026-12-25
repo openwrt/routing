@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 10:20:25 +0100
+Subject: [PATCH] batmand: Don't skip local networks without a link
+
+The rules for the local networks are added when the daemon starts, and
+interfaces without a link were left out. When the LAN was connected later,
+its hosts could not use the tunnel or reach the client itself. When it was
+disconnected before the stop, its rule stayed.
+
+Only leave out interfaces that are down.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/route.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -584,8 +584,8 @@ int add_del_interface_rules(int8_t rule_
+ 
+ 		}
+ 
+-		/* ignore if not up and running */
+-		if (!( ifr_tmp.ifr_flags & IFF_UP) || !(ifr_tmp.ifr_flags & IFF_RUNNING))
++		/* ignore if not up, the link may come later */
++		if (!(ifr_tmp.ifr_flags & IFF_UP))
+ 			continue;
+ 
+ 

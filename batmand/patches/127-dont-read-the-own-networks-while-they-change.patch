@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 08:15:29 +0100
+Subject: [PATCH] batmand: Don't read the own networks while they change
+
+The control thread goes through the list of the announced networks when it
+prints the configuration for batmand -c. The main thread can remove a
+network at the same moment, and then the control thread read freed
+memory.
+
+Use the lock that the main thread holds while it changes the list.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ hna.c               | 18 ++++++++++++++++++
+ hna.h               |  1 +
+ posix/unix_socket.c |  9 +--------
+ 3 files changed, 20 insertions(+), 8 deletions(-)
+
+--- a/hna.c
++++ b/hna.c
+@@ -281,6 +281,24 @@ unlock_chg_list:
+ 		debug_output(0, "Error - could not unlock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
+ }
+ 
++/* called by the control thread, the main thread changes the list */
++void hna_local_print(int sock)
++{
++	struct hna_local_entry *hna_local_entry;
++	char hna_addr_str[ADDR_STR_LEN];
++
++	if (pthread_mutex_lock(&hna_chg_list_mutex) != 0)
++		debug_output(0, "Error - could not lock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
++
++	list_for_each_entry(hna_local_entry, &hna_list, list) {
++		addr_to_string(hna_local_entry->addr, hna_addr_str, sizeof(hna_addr_str));
++		dprintf(sock, " -a %s/%i", hna_addr_str, hna_local_entry->netmask);
++	}
++
++	if (pthread_mutex_unlock(&hna_chg_list_mutex) != 0)
++		debug_output(0, "Error - could not unlock hna_chg_list mutex in %s(): %s \n", __func__, strerror(errno));
++}
++
+ unsigned char *hna_local_update_vis_packet(unsigned char *vis_packet, uint16_t *vis_packet_size)
+ {
+ 	struct hna_local_entry *hna_local_entry;
+--- a/hna.h
++++ b/hna.h
+@@ -76,6 +76,7 @@ void hna_free(void);
+ void hna_local_task_add_ip(uint32_t ip_addr, uint16_t netmask, uint8_t route_action);
+ void hna_local_task_add_str(char *hna_string, uint8_t route_action, uint8_t runtime);
+ void hna_local_task_exec(void);
++void hna_local_print(int sock);
+ 
+ unsigned char *hna_local_update_vis_packet(unsigned char *vis_packet, uint16_t *vis_packet_size);
+ void hna_local_update_routes(struct hna_local_entry *hna_local_entry, int8_t route_action);
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -158,7 +158,6 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 	struct unix_client *unix_client;
+ 	struct debug_level_info *debug_level_info;
+ 	struct list_head *list_pos, *unix_pos_tmp, *debug_pos, *debug_pos_tmp, *prev_list_head, *prev_list_head_unix;
+-	struct hna_local_entry *hna_local_entry;
+ 	struct batman_if *batman_if;
+ 	struct timeval tv;
+ 	struct sockaddr_un sun_addr;
+@@ -451,13 +450,7 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 								}
+ 
+-								list_for_each(debug_pos, &hna_list) {
+-
+-									hna_local_entry = list_entry(debug_pos, struct hna_local_entry, list);
+-
+-									addr_to_string(hna_local_entry->addr, str, sizeof (str));
+-									dprintf(unix_client->sock, " -a %s/%i", str, hna_local_entry->netmask);
+-								}
++								hna_local_print(unix_client->sock);
+ 
+ 								if (debug_level != 0)
+ 									dprintf(unix_client->sock, " -d %i", debug_level);

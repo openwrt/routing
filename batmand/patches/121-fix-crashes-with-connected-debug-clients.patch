@@ -1,0 +1,64 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:42:56 +0100
+Subject: [PATCH] batmand: Fix crashes with connected debug clients
+
+debug_output() used its argument list again for every further client. On
+x86-64 the daemon crashed or hung when two of them were connected. When
+another thread held the lock, it called itself to print a warning that
+needs the same lock, until the stack was full. The stacks are small with
+musl, so a busy gateway crashed this way.
+
+The control thread also lost idle clients from its list when another one
+left. When such a client was gone and another one was connected, the
+thread used a whole processor core.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/unix_socket.c | 16 ++++++++--------
+ 1 file changed, 8 insertions(+), 8 deletions(-)
+
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -93,12 +93,9 @@ void debug_output(int8_t debug_prio, con
+ 	if ((debug_clients.clients_num == NULL) || (debug_clients.clients_num[debug_prio_intern] < 1))
+ 		return;
+ 
+-	if (pthread_mutex_trylock((pthread_mutex_t *)debug_clients.mutex[debug_prio_intern] ) != 0) {
+-		debug_output(0, "Warning - could not trylock mutex (debug_output): %s \n", strerror(EBUSY));
++	/* another thread uses the list, a warning about it would end up here again */
++	if (pthread_mutex_trylock((pthread_mutex_t *)debug_clients.mutex[debug_prio_intern] ) != 0)
+ 		return;
+-	}
+-
+-	va_start(args, format);
+ 
+ 	list_for_each(debug_pos, (struct list_head *)debug_clients.fd_list[debug_prio_intern]) {
+ 
+@@ -112,13 +109,14 @@ void debug_output(int8_t debug_prio, con
+ 			/* clear screen, set cursor back to 0,0 */
+ 			printf("\033[2J\033[0;0f");
+ 
+-		if (((debug_level != 1) && (debug_level != 2)) || (debug_level_info->fd != 1) || (strncmp(format, "EOD", 3) != 0))
++		if (((debug_level != 1) && (debug_level != 2)) || (debug_level_info->fd != 1) || (strncmp(format, "EOD", 3) != 0)) {
++			va_start(args, format);
+ 			vdprintf(debug_level_info->fd, format, args);
++			va_end(args);
++		}
+ 
+ 	}
+ 
+-	va_end(args);
+-
+ 	if (pthread_mutex_unlock((pthread_mutex_t *)debug_clients.mutex[debug_prio_intern]) < 0)
+ 		debug_output(0, "Error - could not unlock mutex (debug_output): %s \n", strerror(errno));
+ }
+@@ -549,6 +547,8 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 						if ( unix_client->sock > max_sock )
+ 							max_sock = unix_client->sock;
+ 
++						prev_list_head_unix = &unix_client->list;
++
+ 					}
+ 
+ 				}

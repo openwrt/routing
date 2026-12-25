@@ -1,0 +1,62 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:35:45 +0100
+Subject: [PATCH] batmand: Skip deleted gateways when choosing one
+
+When a gateway is gone, purge_orig() frees its originator and only marks
+the gateway as deleted. choose_gw() looked at the originator before it
+checked this mark, so it read freed memory.
+
+A gateway is left alone for 30 seconds after a failure, unless it is the
+only one. The deleted gateways were counted too, so the last one that
+could be used had to wait as well.
+
+Check the mark first and count only the gateways that can be used.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c | 21 ++++++++++++---------
+ 1 file changed, 12 insertions(+), 9 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -225,7 +225,7 @@ void choose_gw(void)
+ 	struct gw_node *gw_node, *tmp_curr_gw = NULL;
+ 	uint8_t max_gw_class = 0, max_tq = 0;
+ 	uint32_t current_time, max_gw_factor = 0, tmp_gw_factor = 0;
+-	int download_speed, upload_speed;
++	int download_speed, upload_speed, usable_gws = 0;
+ 	char orig_str[ADDR_STR_LEN];
+ 	prof_start( PROF_choose_gw );
+ 
+@@ -257,19 +257,22 @@ void choose_gw(void)
+ 
+ 		gw_node = list_entry( pos, struct gw_node, list );
+ 
+-		/* ignore this gateway if recent connection attempts were unsuccessful */
+-		/* if it is our only gateway retry immediately */
+-		if ((gw_node != (struct gw_node *)gw_list.next) || (gw_node->list.next != (struct list_head *)&gw_list)) {
++		/* the originator of a deleted gateway may be freed already */
++		if ( ( !gw_node->deleted ) && ( gw_node->orig_node->router != NULL ) )
++			usable_gws++;
+ 
+-			if (current_time < gw_node->last_failure + 30)
+-				continue;
++	}
+ 
+-		}
++	list_for_each( pos, &gw_list ) {
+ 
+-		if ( gw_node->orig_node->router == NULL )
++		gw_node = list_entry( pos, struct gw_node, list );
++
++		if ( ( gw_node->deleted ) || ( gw_node->orig_node->router == NULL ) )
+ 			continue;
+ 
+-		if ( gw_node->deleted )
++		/* ignore this gateway if recent connection attempts were unsuccessful */
++		/* if it is our only gateway retry immediately */
++		if ( ( usable_gws > 1 ) && ( current_time < gw_node->last_failure + 30 ) )
+ 			continue;
+ 
+ 		switch ( routing_class ) {

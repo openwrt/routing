@@ -1,0 +1,45 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:42:39 +0100
+Subject: [PATCH] batmand: Stop in time with a long originator interval
+
+The main loop waited until its next packet was due, and a signal started
+this wait again. With an originator interval of more than five seconds
+the stop could take longer than procd waits. The daemon was killed then
+and left its routes and rules behind.
+
+Don't wait again after such a signal, and wait for one second at most.
+The other tasks of this loop are due once per second anyway.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c      | 4 ++++
+ posix/posix.c | 4 ++++
+ 2 files changed, 8 insertions(+)
+
+--- a/batman.c
++++ b/batman.c
+@@ -840,6 +840,10 @@ int8_t batman(void)
+ 		select_timeout = ((int)(((struct forw_node *)forw_list.next)->send_time - curr_time) > 0 ?
+ 					((struct forw_node *)forw_list.next)->send_time - curr_time : 10);
+ 
++		/* the end of the daemon and the tasks below must not wait for the next packet */
++		if (select_timeout > 1000)
++			select_timeout = 1000;
++
+ 		res = receive_packet(in, sizeof(in), &packet_len, &neigh, select_timeout, &if_incoming);
+ 
+ 		/* on receive error the interface is deactivated in receive_packet() */
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -381,6 +381,10 @@ int8_t receive_packet(unsigned char *pac
+ 
+ 		}
+ 
++		/* the signal has asked for the end of the daemon */
++		if (is_aborted())
++			return 0;
++
+ 	}
+ 
+ 	if ( res == 0 )

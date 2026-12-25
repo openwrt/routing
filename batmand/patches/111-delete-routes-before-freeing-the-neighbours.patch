@@ -1,0 +1,37 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:35:44 +0100
+Subject: [PATCH] batmand: Delete routes before freeing the neighbours
+
+purge_orig() freed the neighbours of an originator and only then called
+update_routes(). That function still reads the address of the router,
+which is one of the neighbours, so it used freed memory.
+
+This happens for every originator with a route when the daemon stops.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ originator.c | 5 +++--
+ 1 file changed, 3 insertions(+), 2 deletions(-)
+
+--- a/originator.c
++++ b/originator.c
+@@ -282,6 +282,9 @@ void purge_orig(uint32_t curr_time)
+ 
+ 			hash_remove_bucket( orig_hash, hashit );
+ 
++			/* this still needs the router, so call it before the neighbours are freed */
++			update_routes( orig_node, NULL, NULL, 0 );
++
+ 			/* for all neighbours towards this originator ... */
+ 			list_for_each_safe( neigh_pos, neigh_temp, &orig_node->neigh_list ) {
+ 
+@@ -315,8 +318,6 @@ void purge_orig(uint32_t curr_time)
+ 
+ 			}
+ 
+-			update_routes( orig_node, NULL, NULL, 0 );
+-
+ 			debugFree( orig_node->bcast_own, 1403 );
+ 			debugFree( orig_node->bcast_own_sum, 1404 );
+ 			debugFree( orig_node, 1405 );

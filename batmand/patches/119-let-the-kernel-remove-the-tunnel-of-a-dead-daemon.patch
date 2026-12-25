@@ -1,0 +1,71 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:42:39 +0100
+Subject: [PATCH] batmand: Let the kernel remove the tunnel of a dead daemon
+
+The tunnel device was persistent. When the daemon was killed, the device
+stayed with its address and routes. When the gateway was started again,
+it opened another one, but the traffic for its clients still went into
+the old device.
+
+Without TUNSETPERSIST the kernel removes the device together with the
+daemon. Close it for the commands that the daemon runs, because they can
+end later than the daemon.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/tun.c | 22 ++++------------------
+ 1 file changed, 4 insertions(+), 18 deletions(-)
+
+--- a/linux/tun.c
++++ b/linux/tun.c
+@@ -27,7 +27,7 @@
+ #include <sys/ioctl.h>
+ #include <arpa/inet.h>    /* inet_ntop() */
+ #include <netinet/in.h>
+-#include <linux/if_tun.h> /* TUNSETPERSIST, ... */
++#include <linux/if_tun.h> /* TUNSETIFF, ... */
+ #include <linux/if.h>     /* ifr_if, ifr_tun */
+ #include <sys/socket.h>
+ #include <stdio.h>
+@@ -166,13 +166,7 @@ int8_t probe_tun(uint8_t print_to_stderr
+ 
+ int8_t del_dev_tun( int32_t fd ) {
+ 
+-	if ( ioctl( fd, TUNSETPERSIST, 0 ) < 0 ) {
+-
+-		debug_output( 0, "Error - can't delete tun device: %s\n", strerror(errno) );
+-		return -1;
+-
+-	}
+-
++	/* the kernel removes the device together with its last user */
+ 	close( fd );
+ 
+ 	return 1;
+@@ -194,7 +188,8 @@ int8_t add_dev_tun( struct batman_if *ba
+ 	ifr_tun.ifr_flags = IFF_TUN | IFF_NO_PI;
+ 	strncpy( ifr_tun.ifr_name, "gate%d", IFNAMSIZ );
+ 
+-	if ( ( *fd = open( "/dev/net/tun", O_RDWR ) ) < 0 ) {
++	/* a command that is started later must not keep the device */
++	if ( ( *fd = open( "/dev/net/tun", O_RDWR | O_CLOEXEC ) ) < 0 ) {
+ 
+ 		debug_output( 0, "Error - can't create tun device (/dev/net/tun): %s\n", strerror(errno) );
+ 		return -1;
+@@ -209,15 +204,6 @@ int8_t add_dev_tun( struct batman_if *ba
+ 
+ 	}
+ 
+-	if ( ioctl( *fd, TUNSETPERSIST, 1 ) < 0 ) {
+-
+-		debug_output( 0, "Error - can't create tun device (TUNSETPERSIST): %s\n", strerror(errno) );
+-		close(*fd);
+-		return -1;
+-
+-	}
+-
+-
+ 	tmp_fd = socket( AF_INET, SOCK_DGRAM, 0 );
+ 
+ 	if ( tmp_fd < 0 ) {

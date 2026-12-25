@@ -1,0 +1,169 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 20:13:24 +0100
+Subject: [PATCH] batmand: Remove all routes of a dead daemon at the start
+
+A daemon that was killed leaves its routes and rules behind, and the
+next one removes them at its start. For a route without a router it
+used the router of the route before, so the kernel did not find it. With
+more than about 60 routes the list comes in several parts, and only the
+first one was read. A route that was left could then hide the new one
+and send the traffic the wrong way.
+
+Read the whole list and start with empty values for every entry.
+
+The firewall rules stay behind too, and the next daemon added them once
+more. Now a rule is only added when it is not there yet. All of them have
+the comment batmand, because the daemon must not take over the same rule
+of somebody else and remove it at the end.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/route.c | 40 +++++++++++++++++++++++++++-------------
+ linux/tun.c   | 36 +++++++++++++++++++++---------------
+ 2 files changed, 48 insertions(+), 28 deletions(-)
+
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -630,12 +630,11 @@ int add_del_interface_rules(int8_t rule_
+ 
+ int flush_routes_rules(int8_t is_rule)
+ {
+-	int netlink_sock, rtl;
+-	size_t len;
+-	int32_t dest = 0, router = 0, ifi = 0;
+-	uint32_t prio = 0;
+-	int8_t rule_type = 0;
+-	char buf[8192], *dev = NULL;
++	int netlink_sock, rtl, len = 0;
++	int32_t dest, router, ifi;
++	uint32_t prio;
++	int8_t rule_type;
++	char buf[8192], *dev;
+ 	struct sockaddr_nl nladdr;
+ 	struct iovec iov;
+ 	struct msghdr msg;
+@@ -689,10 +688,23 @@ int flush_routes_rules(int8_t is_rule)
+ 	msg.msg_iovlen = 1;
+ 	msg.msg_control = NULL;
+ 
+-	len = recvmsg(netlink_sock, &msg, 0);
+-	nh = (struct nlmsghdr *)buf;
++	while (1) {
+ 
+-	while (NLMSG_OK(nh, len)) {
++		/* a long list comes in several parts */
++		if (!NLMSG_OK(nh, len)) {
++
++			if ((len = recvmsg(netlink_sock, &msg, 0)) <= 0) {
++
++				debug_output(0, "Error - can't read the %s for flushing: %s\n", (is_rule ? "routing rules" : "routing table"), strerror(errno));
++				close(netlink_sock);
++				return -1;
++
++			}
++
++			nh = (struct nlmsghdr *)buf;
++			continue;
++
++		}
+ 
+ 		if (nh->nlmsg_type == NLMSG_DONE)
+ 			break;
+@@ -715,6 +727,12 @@ int flush_routes_rules(int8_t is_rule)
+ 			(rtm->rtm_table != BATMAN_RT_TABLE_HOSTS) && (rtm->rtm_table != BATMAN_RT_TABLE_TUNNEL))
+ 			continue;
+ 
++		/* no route or rule has all of these attributes */
++		dest = router = ifi = 0;
++		prio = 0;
++		rule_type = 0;
++		dev = NULL;
++
+ 		while (RTA_OK(rtap, rtl)) {
+ 
+ 			switch(rtap->rta_type) {
+@@ -790,10 +808,6 @@ int flush_routes_rules(int8_t is_rule)
+ 				break;
+ 			}
+ 
+-			/* sometimes dest and router are not reset */
+-			if (rule_type == ROUTE_TYPE_UNREACHABLE)
+-				dest = router = 0;
+-
+ 			add_del_route(dest, rtm->rtm_dst_len, router, 0, ifi, "unknown", rtm->rtm_table, rule_type, ROUTE_DEL);
+ 		}
+ 
+--- a/linux/tun.c
++++ b/linux/tun.c
+@@ -42,14 +42,20 @@
+ #include "../batman.h"
+ #include "../types.h"
+ 
+-#define IPTABLES_ADD_MASQ "iptables -t nat -A POSTROUTING -o %s -j MASQUERADE"
+-#define IPTABLES_DEL_MASQ "iptables -t nat -D POSTROUTING -o %s -j MASQUERADE"
++/* the comment tells our rules from the same ones that somebody else has added */
++#define RULE_MASQ "POSTROUTING -o %s -m comment --comment batmand -j MASQUERADE"
++#define RULE_MSS "POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o %s -m comment --comment batmand -j TCPMSS --clamp-mss-to-pmtu"
++#define RULE_ACC "POSTROUTING -s %s/%i -m comment --comment batmand -j ACCEPT"
++
++/* a daemon that was killed leaves its rules behind, so look for the same rule before it is added */
++#define IPTABLES_ADD_MASQ "iptables -t nat -C " RULE_MASQ " 2> /dev/null || iptables -t nat -A " RULE_MASQ
++#define IPTABLES_DEL_MASQ "iptables -t nat -D " RULE_MASQ
+ 
+-#define IPTABLES_ADD_MSS "iptables -t mangle -I POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o %s -j TCPMSS --clamp-mss-to-pmtu"
+-#define IPTABLES_DEL_MSS "iptables -t mangle -D POSTROUTING -p tcp --tcp-flags SYN,RST SYN -o %s -j TCPMSS --clamp-mss-to-pmtu"
++#define IPTABLES_ADD_MSS "iptables -t mangle -C " RULE_MSS " 2> /dev/null || iptables -t mangle -I " RULE_MSS
++#define IPTABLES_DEL_MSS "iptables -t mangle -D " RULE_MSS
+ 
+-#define IPTABLES_ADD_ACC "iptables -t nat -I POSTROUTING -s %s/%i -j ACCEPT"
+-#define IPTABLES_DEL_ACC "iptables -t nat -D POSTROUTING -s %s/%i -j ACCEPT"
++#define IPTABLES_ADD_ACC "iptables -t nat -C " RULE_ACC " 2> /dev/null || iptables -t nat -I " RULE_ACC
++#define IPTABLES_DEL_ACC "iptables -t nat -D " RULE_ACC
+ 
+ 
+ /* the redirection below is valid for all threads */
+@@ -116,34 +122,34 @@ static void exec_iptables_rule(const cha
+ }
+ 
+ void add_nat_rule(char *dev) {
+-	char cmd[150];
++	char cmd[400];
+ 
+-	sprintf(cmd, IPTABLES_ADD_MASQ, dev);
++	snprintf(cmd, sizeof(cmd), IPTABLES_ADD_MASQ, dev, dev);
+ 	exec_iptables_rule(cmd, ROUTE_ADD);
+ 
+-	sprintf(cmd, IPTABLES_ADD_MSS, dev);
++	snprintf(cmd, sizeof(cmd), IPTABLES_ADD_MSS, dev, dev);
+ 	exec_iptables_rule(cmd, ROUTE_ADD);
+ }
+ 
+ void del_nat_rule(char *dev) {
+-	char cmd[150];
++	char cmd[400];
+ 
+-	sprintf(cmd, IPTABLES_DEL_MASQ, dev);
++	snprintf(cmd, sizeof(cmd), IPTABLES_DEL_MASQ, dev);
+ 	exec_iptables_rule(cmd, ROUTE_DEL);
+ 
+-	sprintf(cmd, IPTABLES_DEL_MSS, dev);
++	snprintf(cmd, sizeof(cmd), IPTABLES_DEL_MSS, dev);
+ 	exec_iptables_rule(cmd, ROUTE_DEL);
+ }
+ 
+ void hna_local_update_nat(uint32_t hna_ip, uint8_t netmask, int8_t route_action) {
+-	char cmd[100], ip_addr[16];
++	char cmd[400], ip_addr[16];
+ 
+ 	inet_ntop(AF_INET, &hna_ip, ip_addr, sizeof(ip_addr));
+ 
+ 	if (route_action == ROUTE_DEL)
+-		sprintf(cmd, IPTABLES_DEL_ACC, ip_addr, netmask);
++		snprintf(cmd, sizeof(cmd), IPTABLES_DEL_ACC, ip_addr, netmask);
+ 	else
+-		sprintf(cmd, IPTABLES_ADD_ACC, ip_addr, netmask);
++		snprintf(cmd, sizeof(cmd), IPTABLES_ADD_ACC, ip_addr, netmask, ip_addr, netmask);
+ 
+ 	exec_iptables_rule(cmd, route_action);
+ }

@@ -1,0 +1,35 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:40 +0100
+Subject: [PATCH] batmand: Don't wake up thousands of times per second for the
+ tunnel
+
+Both tunnel threads waited only 250 microseconds for a packet, so a
+gateway and its clients were never idle. Wait for 250 milliseconds, as
+get_tun_ip() does.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -247,7 +247,7 @@ void *client_to_gw_tun(void *arg)
+ 	while (!tunnel_is_stopped(curr_gw_data)) {
+ 
+ 		tv.tv_sec = 0;
+-		tv.tv_usec = 250;
++		tv.tv_usec = 250000;
+ 
+ 		memcpy(&tmp_wait_sockets, &wait_sockets, sizeof(fd_set));
+ 
+@@ -606,7 +606,7 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 	while (!gateway_is_stopped()) {
+ 
+ 		tv.tv_sec = 0;
+-		tv.tv_usec = 250;
++		tv.tv_usec = 250000;
+ 		memcpy(&tmp_wait_sockets, &wait_sockets, sizeof(fd_set));
+ 
+ 		res = select(max_sock + 1, &tmp_wait_sockets, NULL, NULL, &tv);

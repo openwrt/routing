@@ -1,0 +1,32 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 02:24:28 +0100
+Subject: [PATCH] batmand: Don't count lost packets as received
+
+When exactly 63 packets of a neighbour are lost in a row, the window with
+the received ones moves by its full size. bit_shift() then read the
+memory in front of the window, so some of the lost packets were counted
+as received and the neighbour looked better than it was.
+
+Start with an empty window, as after more lost packets.
+
+Fixes: d2555ea376f5 ("sequence structs replaced by bitarrays")
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ bitarray.c | 4 ++--
+ 1 file changed, 2 insertions(+), 2 deletions(-)
+
+--- a/bitarray.c
++++ b/bitarray.c
+@@ -134,9 +134,9 @@ char bit_get_packet( TYPE_OF_WORD *seq_b
+ 
+ 	}
+ 
+-	if ((seq_num_diff > local_win_size) || (seq_num_diff < -local_win_size)) {        /* it seems we missed a lot of packets or the other host restarted */
++	if ((seq_num_diff >= local_win_size) || (seq_num_diff < -local_win_size)) {        /* it seems we missed a lot of packets or the other host restarted */
+ 
+-		if (seq_num_diff > local_win_size)
++		if (seq_num_diff >= local_win_size)
+ 			debug_output(4, "It seems we missed a lot of packets (%i) !\n",  seq_num_diff-1);
+ 
+ 		if (-seq_num_diff > local_win_size)

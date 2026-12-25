@@ -12,6 +12,24 @@ log_once() {
 	logger -t batmand -p "daemon.$1" "$2"
 }
 
+# Sets earliest and latest to the second after the boot in which the network
+# with this device and address came up. netifd only tells for how many seconds
+# it is up, so they differ when a second passes before the answer is there,
+# for example on a busy router. They stay empty if netifd does not tell it.
+up_since() {
+	local uptime
+	local before
+	local now
+
+	read -r before _ < /proc/uptime
+	uptime="$(ubus call network.interface dump | jsonfilter -l 1 -e "@.interface[@.l3_device='$1' && @['ipv4-address'][@.address='$2']].uptime")"
+	read -r now _ < /proc/uptime
+	[ -n "$uptime" ] || return
+
+	earliest=$((${before%.*} - uptime))
+	latest=$((${now%.*} - uptime))
+}
+
 # Prints the index and the IPv4 address of a device.
 get_address() {
 	ip -4 -o addr show dev "${1%%:*}" label "$1" 2>/dev/null
@@ -25,6 +43,12 @@ get_device() {
 	local name="$1"
 	local network_device
 	local addr
+	local ip
+	local now
+	local earliest
+	local latest
+	local old_since
+	local old
 
 	network_get_device network_device "$name"
 	for device in "$name" "${network_device:-$name}"; do
@@ -32,8 +56,18 @@ get_device() {
 		[ -z "$addr" ] || break
 	done
 	[ -n "$addr" ] || return 1
+	addr="${addr%% scope *}"
 
-	echo "$device ${addr%% scope *}" > "$STATE_DIR/$name"
+	# The routes behind an interface are gone when it goes down and comes
+	# back, so also save when its network came up. If this is not known,
+	# the network came up before now.
+	ip="${addr#* inet }"
+	up_since "${device%%:*}" "${ip%%[/ ]*}"
+	[ -e "$STATE_DIR/$name" ] && read -r old_since old < "$STATE_DIR/$name"
+	[ "$old" = "$device $addr" ] && [ "${earliest:-0}" -le "$old_since" ] && return
+
+	read -r now _ < /proc/uptime
+	echo "${latest:-${now%.*}} $device $addr" > "$STATE_DIR/$name"
 }
 
 batmand_start() {
@@ -73,7 +107,7 @@ batmand_start() {
 		# routes over the other interfaces are not interrupted. When this
 		# device has an address, another network uses it now, so forget it.
 		if ! get_device "$name" && [ -e "$STATE_DIR/$name" ]; then
-			read -r old_device _ < "$STATE_DIR/$name"
+			read -r _ old_device _ < "$STATE_DIR/$name"
 			if [ -n "$(get_address "$old_device")" ]; then
 				rm "$STATE_DIR/$name"
 			else

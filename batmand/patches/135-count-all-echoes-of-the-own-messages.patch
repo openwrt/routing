@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 20:19:54 +0100
+Subject: [PATCH] batmand: Count all echoes of the own messages
+
+The link to a neighbour is rated by the own messages that it sends back.
+Their sequence number has 16 bits, but the comparison used 32 bits. So two
+echoes were not counted each time the number started again from zero.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -921,7 +921,7 @@ int8_t batman(void)
+ 			if (is_my_orig) {
+ 				orig_neigh_node = get_orig_node(neigh);
+ 
+-				if ((has_directlink_flag) && (if_incoming->addr.sin_addr.s_addr == bat_packet->orig) && (bat_packet->seqno - if_incoming->out.seqno + 2 == 0)) {
++				if ((has_directlink_flag) && (if_incoming->addr.sin_addr.s_addr == bat_packet->orig) && ((uint16_t)(bat_packet->seqno - if_incoming->out.seqno + 2) == 0)) {
+ 
+ 					debug_output(4, "count own bcast (is_my_orig): old = %i, ", orig_neigh_node->bcast_own_sum[if_incoming->if_num]);
+ 

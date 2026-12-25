@@ -1,0 +1,70 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:29:01 +0100
+Subject: [PATCH] batmand: Use integers for the internal clock
+
+The clock was calculated with float and then converted to a 32 bit
+integer. After 49.7 days the value does not fit anymore. On ARM and MIPS
+the result then stays at the maximum instead of starting from zero, so
+no packet was ever due again. The node sent nothing and dropped out of
+the mesh until the daemon was restarted.
+
+With integers the value wraps, as it always did on x86.
+
+On 32 bit systems the counter of the kernel wraps after 248.5 days. The
+difference of its values is calculated with unsigned numbers now, because
+the overflow of a signed one is not defined in C.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/posix.c | 11 ++++++-----
+ 1 file changed, 6 insertions(+), 5 deletions(-)
+
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -54,7 +54,7 @@
+ #define BAT_LOGO_END(x,y) printf("\x1B[8;0H");fflush(NULL);bat_wait( x, y );              /* end of current picture */
+ 
+ static clock_t last_clock_tick;
+-static float system_tick;
++static long system_tick;
+ 
+ uint8_t tunnel_running = 0;
+ 
+@@ -106,7 +106,8 @@ static void update_internal_clock(void)
+ {
+ 	clock_t current_clock_tick = times_wrapper();
+ 
+-	batman_clock_ticks += (current_clock_tick - last_clock_tick);
++	/* the counter of the kernel wraps too */
++	batman_clock_ticks += ((unsigned long)current_clock_tick - (unsigned long)last_clock_tick);
+ 	last_clock_tick = current_clock_tick;
+ }
+ 
+@@ -116,7 +117,7 @@ uint32_t get_time_msec(void)
+ 
+ 	pthread_mutex_lock(&batman_clock_mutex);
+ 	update_internal_clock();
+-	time = (uint32_t)(((float)(batman_clock_ticks) * 1000) / system_tick);
++	time = (uint32_t)((batman_clock_ticks * 1000) / system_tick);
+ 	pthread_mutex_unlock(&batman_clock_mutex);
+ 
+ 	return time;
+@@ -128,7 +129,7 @@ uint64_t get_time_msec64(void)
+ 
+ 	pthread_mutex_lock(&batman_clock_mutex);
+ 	update_internal_clock();
+-	time = (uint64_t)(((float)(batman_clock_ticks) * 1000) / system_tick);
++	time = (batman_clock_ticks * 1000) / system_tick;
+ 	pthread_mutex_unlock(&batman_clock_mutex);
+ 
+ 	return time;
+@@ -612,7 +613,7 @@ int main(int argc, char *argv[])
+ 	hna_init();
+ 
+ 	/* save start value */
+-	system_tick = (float)sysconf(_SC_CLK_TCK);
++	system_tick = sysconf(_SC_CLK_TCK);
+ 	last_clock_tick = times_wrapper();
+ 	update_internal_clock();
+ 

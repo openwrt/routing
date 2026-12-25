@@ -1,0 +1,93 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:14 +0100
+Subject: [PATCH] batmand: Announce the address of an interface that comes up
+ later
+
+The address of a further interface was announced at the start only. When
+the interface was not ready yet, the node announced 0.0.0.0 instead and
+its neighbours never learned the right address.
+
+Announce it when the interface is activated. When it comes back with
+another address, stop announcing the former one, unless another interface
+has it now.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/init.c | 35 ++++++++++++++++++++++++++++++++---
+ 1 file changed, 32 insertions(+), 3 deletions(-)
+
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -35,6 +35,7 @@
+ #include <arpa/inet.h>
+ #include <fcntl.h>
+ #include <getopt.h>
++#include <ifaddrs.h>
+ #include <netinet/in.h>
+ #include <pthread.h>
+ #include <sys/select.h>
+@@ -460,9 +461,6 @@ void apply_init_args( int argc, char *ar
+ 
+ 			init_interface(batman_if);
+ 
+-			if (batman_if->if_num > 0)
+-				hna_local_task_add_ip(batman_if->addr.sin_addr.s_addr, 32, ROUTE_ADD);
+-
+ 			if (batman_if->if_active) {
+ 
+ 				addr_to_string(batman_if->addr.sin_addr.s_addr, str1, sizeof (str1));
+@@ -819,9 +817,30 @@ void deactivate_interface(struct batman_
+ 	debug_output(3, "Interface deactivated: %s\n", batman_if->dev);
+ }
+ 
++/* asks the kernel, because the change of an address can go unnoticed when two interfaces swap them */
++static int is_own_address(uint32_t addr)
++{
++	struct ifaddrs *addrs, *pos;
++	int found = 0;
++
++	if (getifaddrs(&addrs) < 0)
++		return 1;
++
++	for (pos = addrs; pos != NULL; pos = pos->ifa_next) {
++		if ((pos->ifa_addr != NULL) && (pos->ifa_addr->sa_family == AF_INET) && (pos->ifa_flags & IFF_UP) &&
++		    (((struct sockaddr_in *)pos->ifa_addr)->sin_addr.s_addr == addr))
++			found = 1;
++	}
++
++	freeifaddrs(addrs);
++
++	return found;
++}
++
+ static void activate_interface(struct batman_if *batman_if)
+ {
+ 	struct ifreq int_req;
++	uint32_t old_addr;
+ 	int on = 1, sock_opts;
+ 
+ 	if ( ( batman_if->udp_recv_sock = socket( PF_INET, SOCK_DGRAM, 0 ) ) < 0 ) {
+@@ -950,12 +969,22 @@ static void activate_interface(struct ba
+ 
+ 	}
+ 
++	old_addr = batman_if->out.orig;
+ 	batman_if->out.orig = batman_if->addr.sin_addr.s_addr;
+ 	batman_if->out.prev_sender = batman_if->addr.sin_addr.s_addr;
+ 
+ 	batman_if->if_active = 1;
+ 	active_ifs++;
+ 
++	/* the first interface has the address of the originator, the others are announced like networks */
++	if (batman_if->if_num > 0) {
++		/* it came back with another address */
++		if ((old_addr != 0) && (old_addr != batman_if->addr.sin_addr.s_addr) && (!is_own_address(old_addr)))
++			hna_local_task_add_ip(old_addr, 32, ROUTE_DEL);
++
++		hna_local_task_add_ip(batman_if->addr.sin_addr.s_addr, 32, ROUTE_ADD);
++	}
++
+ 	interface_listen_sockets();
+ 	debug_output(3, "Interface activated: %s\n", batman_if->dev);
+ 

@@ -1,0 +1,59 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 08:15:28 +0100
+Subject: [PATCH] batmand: Tell the kernel which type of route to delete
+
+The daemon has a throw route for every network that it announces. When a
+neighbour announced the same network, the request to delete the throw
+route matched the route over the neighbour as well, and the kernel
+removed that one. The network could not be reached anymore and the throw
+route stayed, even after the end of the daemon.
+
+Set the type of the route also when it is deleted.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/route.c | 30 +++++++++++++++++-------------
+ 1 file changed, 17 insertions(+), 13 deletions(-)
+
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -273,21 +273,25 @@ void add_del_route(uint32_t dest, uint8_
+ 			req->rtm.rtm_scope = RT_SCOPE_UNIVERSE;
+ 
+ 		req->rtm.rtm_protocol = RTPROT_STATIC; /* may be changed to some batman specific value - see <linux/rtnetlink.h> */
++	}
+ 
+-		switch(route_type) {
+-		case ROUTE_TYPE_UNICAST:
+-			req->rtm.rtm_type = RTN_UNICAST;
+-			break;
+-		case ROUTE_TYPE_THROW:
+-			req->rtm.rtm_type = RTN_THROW;
++	switch(route_type) {
++	case ROUTE_TYPE_UNICAST:
++		req->rtm.rtm_type = RTN_UNICAST;
++		break;
++	case ROUTE_TYPE_THROW:
++		req->rtm.rtm_type = RTN_THROW;
++		break;
++	case ROUTE_TYPE_UNREACHABLE:
++		req->rtm.rtm_type = RTN_UNREACHABLE;
++		break;
++	default:
++		/* flush_routes_rules() also deletes routes of other types */
++		if (route_action == ROUTE_DEL)
+ 			break;
+-		case ROUTE_TYPE_UNREACHABLE:
+-			req->rtm.rtm_type = RTN_UNREACHABLE;
+-			break;
+-		default:
+-			debug_output(0, "Error - unknown route type (add_del_route): %i\n", route_type);
+-			return;
+-		}
++
++		debug_output(0, "Error - unknown route type (add_del_route): %i\n", route_type);
++		return;
+ 	}
+ 
+ 	rta = (struct rtattr *)req->buff;

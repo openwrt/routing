@@ -1,0 +1,132 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:42:38 +0100
+Subject: [PATCH] batmand: Don't exit when the gateway can't be started
+
+A client that was told to become a gateway opened the gateway socket while
+its own tunnel still used the same port. This failed and ended the
+daemon.
+
+When a running daemon can't start the gateway, it now prints the error and
+goes on as an ordinary node. A later patch lets the gateway wait for the
+end of the tunnel, so that this change works.
+
+The port of the gateway is no longer written into the address of the
+interface, because other threads use this address at the same time.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ os.h                |  2 +-
+ posix/init.c        | 39 +++++++++++++++++++++++++++------------
+ posix/unix_socket.c | 11 ++++++++---
+ 3 files changed, 36 insertions(+), 16 deletions(-)
+
+--- a/os.h
++++ b/os.h
+@@ -71,7 +71,7 @@ void init_interface(struct batman_if *ba
+ void deactivate_interface(struct batman_if *batman_if);
+ void check_inactive_interfaces(void);
+ void check_active_interfaces(void);
+-void init_interface_gw(void);
++int8_t init_interface_gw(void);
+ void interface_listen_sockets(void);
+ 
+ /* kernel.c */
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -554,8 +554,10 @@ void apply_init_args( int argc, char *ar
+ 			vis_if.sock = socket( PF_INET, SOCK_DGRAM, 0 );
+ 		}
+ 
+-		if (gateway_class != 0)
+-			init_interface_gw();
++		if ((gateway_class != 0) && (init_interface_gw() < 0)) {
++			restore_defaults();
++			exit(EXIT_FAILURE);
++		}
+ 
+ 		if ( debug_level > 0 ) {
+ 
+@@ -1018,28 +1020,28 @@ void check_active_interfaces(void)
+ 
+ 
+ 
+-void init_interface_gw (void) {
++/* returns -1 when the gateway can't be started */
++int8_t init_interface_gw (void) {
+ 
+-	int32_t sock_opts;
++	int32_t sock_opts, res;
+ 	struct batman_if *batman_if = (struct batman_if *)if_list.next;
++	struct sockaddr_in addr = batman_if->addr;
+ 
+-	batman_if->addr.sin_port = htons(GW_PORT);
++	addr.sin_port = htons(GW_PORT);
+ 
+ 	batman_if->udp_tunnel_sock = socket(PF_INET, SOCK_DGRAM, 0);
+ 
+ 	if (batman_if->udp_tunnel_sock < 0) {
+ 
+ 		debug_output( 0, "Error - can't create tunnel socket: %s\n", strerror(errno) );
+-		restore_defaults();
+-		exit(EXIT_FAILURE);
++		goto error;
+ 
+ 	}
+ 
+-	if ( bind( batman_if->udp_tunnel_sock, (struct sockaddr *)&batman_if->addr, sizeof(struct sockaddr_in) ) < 0 ) {
++	if ( bind( batman_if->udp_tunnel_sock, (struct sockaddr *)&addr, sizeof(struct sockaddr_in) ) < 0 ) {
+ 
+ 		debug_output( 0, "Error - can't bind tunnel socket: %s\n", strerror(errno) );
+-		restore_defaults();
+-		exit(EXIT_FAILURE);
++		goto error;
+ 
+ 	}
+ 
+@@ -1047,9 +1049,22 @@ void init_interface_gw (void) {
+ 	sock_opts = fcntl( batman_if->udp_tunnel_sock, F_GETFL, 0 );
+ 	fcntl( batman_if->udp_tunnel_sock, F_SETFL, sock_opts | O_NONBLOCK );
+ 
+-	batman_if->addr.sin_port = htons(PORT);
++	if ((res = pthread_create(&batman_if->listen_thread_id, NULL, &gw_listen, batman_if)) != 0) {
++
++		debug_output(0, "Error - couldn't spawn thread: %s\n", strerror(res));
++		goto error;
++
++	}
++
++	return 0;
++
++error:
++	if (batman_if->udp_tunnel_sock > 0)
++		close(batman_if->udp_tunnel_sock);
+ 
+-	pthread_create( &batman_if->listen_thread_id, NULL, &gw_listen, batman_if );
++	batman_if->udp_tunnel_sock = 0;
++	batman_if->listen_thread_id = 0;
++	return -1;
+ }
+ 
+ 
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -340,10 +340,15 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 										}
+ 
+-										if ( ( !was_gateway ) && ( gateway_class > 0 ) )
+-											init_interface_gw();
+-										else if ((was_gateway) && (gateway_class == 0))
++										if ( ( !was_gateway ) && ( gateway_class > 0 ) ) {
++											/* go on as an ordinary node if this fails */
++											if (init_interface_gw() < 0) {
++												gateway_class = 0;
++												((struct batman_if *)if_list.next)->out.gwflags = 0;
++											}
++										} else if ((was_gateway) && (gateway_class == 0)) {
+ 											del_gw_interface();
++										}
+ 									}
+ 
+ 								}

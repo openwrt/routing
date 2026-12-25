@@ -1,0 +1,472 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 02:19:12 +0100
+Subject: [PATCH] batmand: Only clean up in the main thread
+
+Commands like -g 0 or -r 3 let the control thread wait for the end of the
+gateway thread. When the daemon was stopped in this moment, the main
+thread waited for the same thread. Only one of them woke up, so the
+daemon could hang until it was killed, and its rules stayed behind. The
+main thread now ends the control thread first. It wakes it up at once and
+closes the socket after the end of the thread.
+
+After an error every thread did the clean up itself, so two of them could
+wait for each other. Now such a thread only tells the main thread to end
+the daemon. If this takes more than five seconds, for example because of
+a lock, SIGALRM ends it. The routes and rules of the own networks are
+removed after an error too. An error before the first interface was in
+the list made the clean up read past the end of this list.
+
+After a SIGSEGV the data of the daemon can be broken. Now it only removes
+the routes and rules that the kernel knows and ends.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ allocate.c          | 32 +++++++--------
+ batman.c            |  1 +
+ batman.h            |  3 +-
+ hna.c               |  5 +++
+ originator.c        |  2 +-
+ os.h                |  4 +-
+ posix/init.c        |  2 +-
+ posix/posix.c       | 98 ++++++++++++++++++++++++++++++---------------
+ posix/tunnel.c      |  4 +-
+ posix/unix_socket.c |  2 +-
+ 10 files changed, 97 insertions(+), 56 deletions(-)
+
+--- a/allocate.c
++++ b/allocate.c
+@@ -170,7 +170,7 @@ static void removeMemory( int32_t tag, i
+ 
+ 				debug_output( 0, "Freeing more memory than was allocated: malloc tag = %d, free tag = %d\n", tag, freetag );
+ 				pthread_mutex_unlock(&memory_mutex);
+-				restore_and_exit(0);
++				restore_and_exit();
+ 
+ 			}
+ 
+@@ -185,7 +185,7 @@ static void removeMemory( int32_t tag, i
+ 
+ 		debug_output( 0, "Freeing memory that was never allocated: malloc tag = %d, free tag = %d\n", tag, freetag );
+ 		pthread_mutex_unlock(&memory_mutex);
+-		restore_and_exit(0);
++		restore_and_exit();
+ 
+ 	}
+ 
+@@ -228,7 +228,7 @@ void checkIntegrity(void)
+ 		{
+ 			debug_output( 0, "checkIntegrity - invalid magic number in header: %08x, malloc tag = %d\n", walker->magicNumber, walker->tag );
+ 			pthread_mutex_unlock(&chunk_mutex);
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		memory = (unsigned char *)walker;
+@@ -239,7 +239,7 @@ void checkIntegrity(void)
+ 		{
+ 			debug_output( 0, "checkIntegrity - invalid magic number in trailer: %08x, malloc tag = %d\n", chunkTrailer->magicNumber, walker->tag );
+ 			pthread_mutex_unlock(&chunk_mutex);
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 	}
+ 
+@@ -271,7 +271,7 @@ void *debugMalloc(uint32_t length, int32
+ 	if (memory == NULL)
+ 	{
+ 		debug_output( 0, "Cannot allocate %u bytes, malloc tag = %d\n", (unsigned int)(length + sizeof(struct chunkHeader) + sizeof(struct chunkTrailer)), tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	chunkHeader = (struct chunkHeader *)memory;
+@@ -316,12 +316,12 @@ void *debugRealloc(void *memoryParameter
+ 		if (chunkHeader->magicNumber != MAGIC_NUMBER)
+ 		{
+ 			debug_output( 0, "debugRealloc - invalid magic number in header: %08x, malloc tag = %d\n", chunkHeader->magicNumber, chunkHeader->tag );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		if (checkPadding(memory - getHeaderPad(), getHeaderPad()) == 0) {
+ 			debug_output( 0, "debugRealloc - invalid magic padding in header, malloc tag = %d\n", chunkHeader->tag );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		chunkTrailer = (struct chunkTrailer *)(memory + chunkHeader->length + getTrailerPad(chunkHeader->length));
+@@ -329,12 +329,12 @@ void *debugRealloc(void *memoryParameter
+ 		if (chunkTrailer->magicNumber != MAGIC_NUMBER)
+ 		{
+ 			debug_output( 0, "debugRealloc - invalid magic number in trailer: %08x, malloc tag = %d\n", chunkTrailer->magicNumber, chunkHeader->tag );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		if (checkPadding(memory + chunkHeader->length, getTrailerPad(chunkHeader->length)) == 0) {
+ 			debug_output( 0, "debugRealloc - invalid magic padding in trailer, malloc tag = %d\n", chunkHeader->tag );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 	}
+ 
+@@ -367,12 +367,12 @@ void debugFree(void *memoryParameter, in
+ 	if (chunkHeader->magicNumber != MAGIC_NUMBER)
+ 	{
+ 		debug_output( 0, "debugFree - invalid magic number in header: %08x, malloc tag = %d, free tag = %d\n", chunkHeader->magicNumber, chunkHeader->tag, tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	if (checkPadding(memory - getHeaderPad(), getHeaderPad()) == 0) {
+ 		debug_output( 0, "debugFree - invalid magic padding in header, malloc tag = %d\n", chunkHeader->tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	previous = NULL;
+@@ -390,7 +390,7 @@ void debugFree(void *memoryParameter, in
+ 	{
+ 		debug_output( 0, "Double free detected, malloc tag = %d, free tag = %d\n", chunkHeader->tag, tag );
+ 		pthread_mutex_unlock(&chunk_mutex);
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	if (previous == NULL)
+@@ -406,12 +406,12 @@ void debugFree(void *memoryParameter, in
+ 	if (chunkTrailer->magicNumber != MAGIC_NUMBER)
+ 	{
+ 		debug_output( 0, "debugFree - invalid magic number in trailer: %08x, malloc tag = %d, free tag = %d\n", chunkTrailer->magicNumber, chunkHeader->tag, tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	if (checkPadding(memory + chunkHeader->length, getTrailerPad(chunkHeader->length)) == 0) {
+ 		debug_output( 0, "debugFree - invalid magic padding in trailer, malloc tag = %d\n", chunkHeader->tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ #if defined MEMORY_USAGE
+@@ -444,7 +444,7 @@ void *debugMalloc(uint32_t length, int32
+ 	if (result == NULL)
+ 	{
+ 		debug_output( 0, "Cannot allocate %u bytes, malloc tag = %d\n", length, tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	return result;
+@@ -459,7 +459,7 @@ void *debugRealloc(void *memory, uint32_
+ 	if (result == NULL)
+ 	{
+ 		debug_output( 0, "Cannot re-allocate %u bytes, malloc tag = %d\n", length, tag );
+-		restore_and_exit(0);
++		restore_and_exit();
+ 	}
+ 
+ 	return result;
+--- a/batman.c
++++ b/batman.c
+@@ -1035,6 +1035,7 @@ send_packets:
+ 	purge_orig(get_time_msec() + (5 * purge_timeout) + originator_interval);
+ 
+ 	hash_destroy(orig_hash);
++	orig_hash = NULL;
+ 
+ 	list_for_each_safe(list_pos, forw_pos_tmp, &forw_list) {
+ 
+--- a/batman.h
++++ b/batman.h
+@@ -26,6 +26,7 @@
+ 
+ #include <sys/types.h>
+ #include <pthread.h>
++#include <signal.h>
+ #include <stdint.h>
+ #include <sys/select.h>
+ #include <sys/un.h>
+@@ -151,7 +152,7 @@ extern char *policy_routing_script;
+ extern int policy_routing_pipe;
+ extern pid_t policy_routing_script_pid;
+ 
+-extern int8_t stop;
++extern volatile sig_atomic_t stop;
+ extern int nat_tool_avail;
+ extern int8_t disable_client_nat;
+ 
+--- a/hna.c
++++ b/hna.c
+@@ -758,6 +758,9 @@ void hna_free(void)
+ 	/* hna local */
+ 	list_for_each_safe(list_pos, list_pos_tmp, &hna_list) {
+ 		hna_local_entry = list_entry(list_pos, struct hna_local_entry, list);
++
++		/* an error during the clean up can lead here a second time */
++		list_del((struct list_head *)&hna_list, list_pos, &hna_list);
+ 		hna_local_update_routes(hna_local_entry, ROUTE_DEL);
+ 
+ 		debugFree(hna_local_entry, 1705);
+@@ -780,4 +783,6 @@ void hna_free(void)
+ 	/* hna global */
+ 	if (hna_global_hash != NULL)
+ 		hash_delete(hna_global_hash, _hna_global_hash_del);
++
++	hna_global_hash = NULL;
+ }
+--- a/originator.c
++++ b/originator.c
+@@ -145,7 +145,7 @@ struct orig_node *get_orig_node( uint32_
+ 		if ( swaphash == NULL ) {
+ 
+ 			debug_output( 0, "Couldn't resize hash table \n" );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 
+ 		}
+ 
+--- a/os.h
++++ b/os.h
+@@ -46,8 +46,8 @@ void addr_to_string( uint32_t addr, char
+ 
+ int8_t is_aborted(void);
+ void handler(int32_t sig);
+-void segmentation_fault(int32_t sig) NO_RETURN;
+-void restore_and_exit(uint8_t is_sigsegv) NO_RETURN;
++void segmentation_fault(int32_t sig);
++void restore_and_exit(void) NO_RETURN;
+ 
+ /* route.c */
+ void add_del_route( uint32_t dest, uint8_t netmask, uint32_t router, uint32_t src_ip, int32_t ifi, const char *dev, uint8_t rt_table, int8_t route_type, int8_t del );
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -50,7 +50,7 @@
+ #include "../packet.h"
+ #include "../types.h"
+ 
+-int8_t stop;
++volatile sig_atomic_t stop;
+ int no_detach;
+ 
+ 
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -58,6 +58,10 @@ static long system_tick;
+ 
+ uint8_t tunnel_running = 0;
+ 
++/* only this thread cleans up and waits for the others */
++static pthread_t main_thread;
++static int8_t ended_by_error = 0;
++
+ static pthread_mutex_t batman_clock_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static struct tms dummy_tms_struct;
+ 
+@@ -444,6 +448,10 @@ void del_gw_interface(void)
+ {
+ 	struct batman_if *batman_if = (struct batman_if *)if_list.next;
+ 
++	/* the daemon can end before it has an interface */
++	if (list_empty(&if_list))
++		return;
++
+ 	if (batman_if->udp_tunnel_sock > 0) {
+ 
+ 		if (batman_if->listen_thread_id != 0) {
+@@ -458,12 +466,31 @@ void del_gw_interface(void)
+ 	}
+ }
+ 
++/* the control thread changes the gateway and the rules too, so it has to end before they are removed */
++static void stop_control_thread(void)
++{
++	stop = 1;
++
++	/* wakes up the thread, the socket can't be closed as long as somebody uses it */
++	if (unix_if.unix_sock)
++		shutdown(unix_if.unix_sock, SHUT_RDWR);
++
++	if (unix_if.listen_thread_id != 0)
++		pthread_join(unix_if.listen_thread_id, NULL);
++
++	if (unix_if.unix_sock)
++		close(unix_if.unix_sock);
++
++	unix_if.unix_sock = 0;
++	unix_if.listen_thread_id = 0;
++}
++
+ void restore_defaults(void) {
+ 
+ 	struct list_head *if_pos, *if_pos_tmp;
+ 	struct batman_if *batman_if;
+ 
+-	stop = 1;
++	stop_control_thread();
+ 
+ 	if ( routing_class > 0 )
+ 		add_del_interface_rules(RULE_DEL);
+@@ -493,14 +520,6 @@ void restore_defaults(void) {
+ 	if ( vis_if.sock )
+ 		close( vis_if.sock );
+ 
+-	if ( unix_if.unix_sock )
+-		close( unix_if.unix_sock );
+-
+-	if ( unix_if.listen_thread_id != 0 ) {
+-		pthread_join( unix_if.listen_thread_id, NULL );
+-		unix_if.listen_thread_id = 0;
+-	}
+-
+ 	if ( debug_level == 0 )
+ 		closelog();
+ 
+@@ -513,57 +532,69 @@ void restore_defaults(void) {
+ 
+ 
+ 
+-void restore_and_exit( uint8_t is_sigsegv ) {
++/* ends the daemon after an error, every thread can call this */
++void restore_and_exit(void) {
+ 
++	static int8_t cleaning_up = 0;
+ 	struct orig_node *orig_node;
+ 	struct hash_it_t *hashit = NULL;
+ 
+-	if ( !unix_client ) {
++	if ( unix_client )
++		exit(EXIT_FAILURE);
+ 
+-		/* remove tun interface first */
+-		stop = 1;
++	/* this thread may hold a lock that the clean up needs, then this ends the daemon */
++	if (!ended_by_error)
++		alarm(5);
+ 
+-		del_gw_interface();
++	ended_by_error = 1;
++	stop = 1;
+ 
+-		if ( ( routing_class != 0 ) && ( curr_gateway != NULL ) )
+-			del_default_route();
++	if (!pthread_equal(pthread_self(), main_thread)) {
+ 
+-		/* all rules and routes were purged in segmentation_fault() */
+-		if ( !is_sigsegv ) {
++		pthread_kill(main_thread, SIGTERM);
++		pthread_exit(NULL);
+ 
+-			while ( NULL != ( hashit = hash_iterate( orig_hash, hashit ) ) ) {
++	}
+ 
+-				orig_node = hashit->bucket->data;
++	/* another error during the clean up */
++	if (cleaning_up)
++		_exit(EXIT_FAILURE);
+ 
+-				update_routes( orig_node, NULL, NULL, 0 );
++	cleaning_up = 1;
+ 
+-			}
++	/* the hash only exists while batman() runs */
++	while ( ( orig_hash != NULL ) && ( NULL != ( hashit = hash_iterate( orig_hash, hashit ) ) ) ) {
+ 
+-		}
++		orig_node = hashit->bucket->data;
+ 
+-		restore_defaults();
++		update_routes( orig_node, NULL, NULL, 0 );
+ 
+ 	}
+ 
+-	if (is_sigsegv)
+-		raise(SIGSEGV);
++	stop_control_thread();
++	hna_free();
++	restore_defaults();
+ 
+-	/* call exit always even if it will not be reached to make the compiler happy */
+ 	exit(EXIT_FAILURE);
+ }
+ 
+ 
+ 
+-void segmentation_fault(int32_t BATMANUNUSED(sig)) {
++/* the data of the daemon may be broken, so only ask the kernel for its routes and rules and remove them */
++void segmentation_fault(int32_t sig) {
+ 
+-	signal(SIGSEGV, SIG_DFL);
++	signal(sig, SIG_DFL);
+ 
+-	debug_output( 0, "Error - SIGSEGV received, trying to clean up ... \n" );
++	/* never wait for a lock of another thread */
++	alarm(2);
+ 
+ 	flush_routes_rules(0);
+ 	flush_routes_rules(1);
+ 
+-	restore_and_exit(1);
++	debug_output( 0, "Error - SIGSEGV received, the routes and rules are removed\n" );
++
++	/* it is blocked until this function returns, then it ends the daemon */
++	raise(sig);
+ }
+ 
+ 
+@@ -614,6 +645,8 @@ int main(int argc, char *argv[])
+ 	}
+ 
+ 
++	main_thread = pthread_self();
++
+ 	INIT_LIST_HEAD_FIRST(forw_list);
+ 	INIT_LIST_HEAD_FIRST(gw_list);
+ 	INIT_LIST_HEAD_FIRST(if_list);
+@@ -634,12 +667,13 @@ int main(int argc, char *argv[])
+ 	res = batman();
+ 
+ 	/* cleaning up */
++	stop_control_thread();
+ 	hna_free();
+ 
+ 	restore_defaults();
+ 	cleanup();
+ 	checkLeak();
+-	return res;
++	return (ended_by_error ? EXIT_FAILURE : res);
+ }
+ 
+ 
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -475,7 +475,7 @@ static struct gw_client *get_ip_addr(str
+ 
+ 		if (swaphash == NULL) {
+ 			debug_output( 0, "Couldn't resize hash table \n" );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		*wip_hash = swaphash;
+@@ -483,7 +483,7 @@ static struct gw_client *get_ip_addr(str
+ 
+ 		if (swaphash == NULL) {
+ 			debug_output( 0, "Couldn't resize hash table \n" );
+-			restore_and_exit(0);
++			restore_and_exit();
+ 		}
+ 
+ 		*vip_hash = swaphash;
+--- a/posix/unix_socket.c
++++ b/posix/unix_socket.c
+@@ -187,7 +187,7 @@ void *unix_listen(void * BATMANUNUSED(ar
+ 
+ 		res = select(max_sock + 1, &tmp_wait_sockets, NULL, NULL, &tv);
+ 
+-		/* the main thread has closed the socket already */
++		/* the main thread has shut down the socket */
+ 		if (is_aborted())
+ 			break;
+ 

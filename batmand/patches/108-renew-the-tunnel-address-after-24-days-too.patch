@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:41:34 +0100
+Subject: [PATCH] batmand: Renew the tunnel address after 24 days too
+
+A new tunnel took zero as the time of its last renewal attempt. When the
+daemon had been running for 24.9 to 49.7 days, this looked like a time in
+the future, so the client did not renew its address. The gateway forgot
+the client after 21 minutes and could give its address to another one,
+which then got the answers.
+
+Start with the time when the address was received.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 6 +++---
+ 1 file changed, 3 insertions(+), 3 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -169,8 +169,8 @@ void *client_to_gw_tun(void *arg)
+ 	struct sockaddr_in gw_addr, my_addr, sender_addr;
+ 	struct timeval tv;
+ 	struct list_head_first packet_list;
+-	int32_t res, max_sock, buff_len, udp_sock, tun_fd, tun_ifi, sock_opts, i, num_refresh_lease = 0, last_refresh_attempt = 0;
+-	uint32_t addr_len, current_time, ip_lease_time = 0, gw_state_time = 0, my_tun_addr = 0, ignore_packet;
++	int32_t res, max_sock, buff_len, udp_sock, tun_fd, tun_ifi, sock_opts, i, num_refresh_lease = 0;
++	uint32_t addr_len, current_time, ip_lease_time = 0, last_refresh_attempt, gw_state_time = 0, my_tun_addr = 0, ignore_packet;
+ 	char tun_if[IFNAMSIZ], my_str[ADDR_STR_LEN], gw_str[ADDR_STR_LEN], gw_state = GW_STATE_UNKNOWN;
+ 	unsigned char buff[1501];
+ 	fd_set wait_sockets, tmp_wait_sockets;
+@@ -222,7 +222,7 @@ void *client_to_gw_tun(void *arg)
+ 		goto udp_out;
+ 	}
+ 
+-	ip_lease_time = get_time_msec();
++	last_refresh_attempt = ip_lease_time = get_time_msec();
+ 
+ 	addr_to_string(my_tun_addr, my_str, sizeof(my_str));
+ 	addr_to_string(curr_gw_data->orig, gw_str, sizeof(gw_str));

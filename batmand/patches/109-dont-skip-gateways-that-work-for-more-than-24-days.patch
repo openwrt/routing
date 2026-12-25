@@ -1,0 +1,127 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:35:43 +0100
+Subject: [PATCH] batmand: Don't skip gateways that work for more than 24 days
+
+The time of the last failure of a gateway was compared as a signed 32 bit
+number of milliseconds. When it was more than 24.9 days ago, the sign
+changed and the gateway looked as if it had failed a moment ago. A client
+that had to choose between several such gateways found none of them for
+the next 24.9 days.
+
+Store the time in seconds, so that it does not wrap.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c       | 6 +++---
+ originator.c   | 2 +-
+ os.h           | 1 +
+ posix/posix.c  | 5 +++++
+ posix/tunnel.c | 6 +++---
+ types.h        | 2 +-
+ 6 files changed, 14 insertions(+), 8 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -230,7 +230,7 @@ void choose_gw(void)
+ 	prof_start( PROF_choose_gw );
+ 
+ 
+-	current_time = get_time_msec();
++	current_time = get_time_sec();
+ 	if ((routing_class == 0) || ((routing_class < 4) && ((int64_t)(get_time_msec64() - (originator_interval * local_win_size)) < 0))) {
+ 
+ 		prof_stop( PROF_choose_gw );
+@@ -261,7 +261,7 @@ void choose_gw(void)
+ 		/* if it is our only gateway retry immediately */
+ 		if ((gw_node != (struct gw_node *)gw_list.next) || (gw_node->list.next != (struct list_head *)&gw_list)) {
+ 
+-			if ((int)(current_time - (gw_node->last_failure + 30000)) < 0)
++			if (current_time < gw_node->last_failure + 30)
+ 				continue;
+ 
+ 		}
+@@ -475,7 +475,7 @@ void update_gw_list(struct orig_node *or
+ 
+ 	gw_node->orig_node = orig_node;
+ 	gw_node->gw_port = gw_port;
+-	gw_node->last_failure = get_time_msec();
++	gw_node->last_failure = get_time_sec();
+ 
+ 	list_add_tail( &gw_node->list, &gw_list );
+ 
+--- a/originator.c
++++ b/originator.c
+@@ -238,7 +238,7 @@ void update_orig(struct orig_node *orig_
+ 				}
+ 
+ 				/* if this gateway had not a gateway failure within the last 30 seconds */
+-				if ((gw_node != NULL) && ((int)(curr_time - (gw_node->last_failure + 30000)) > 0)) {
++				if ((gw_node != NULL) && (get_time_sec() >= gw_node->last_failure + 30)) {
+ 
+ 					debug_output(3, "Gateway client - restart gateway selection: better gateway found (tq curr: %i, tq new: %i) \n", curr_gateway->orig_node->router->tq_avg, orig_node->router->tq_avg);
+ 
+--- a/os.h
++++ b/os.h
+@@ -37,6 +37,7 @@
+ 
+ uint32_t get_time_msec(void);
+ uint64_t get_time_msec64(void);
++uint32_t get_time_sec(void);
+ int32_t rand_num( int32_t limit );
+ void addr_to_string( uint32_t addr, char *str, int32_t len );
+ 
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -135,6 +135,11 @@ uint64_t get_time_msec64(void)
+ 	return time;
+ }
+ 
++uint32_t get_time_sec(void)
++{
++	return get_time_msec64() / 1000;
++}
++
+ /* batman animation */
+ static void sym_print( char x, char y, const char *z ) {
+ 
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -216,7 +216,7 @@ void *client_to_gw_tun(void *arg)
+ 
+ 
+ 	if (get_tun_ip(&gw_addr, udp_sock, &my_tun_addr) < 0) {
+-		curr_gw_data->gw_node->last_failure = get_time_msec();
++		curr_gw_data->gw_node->last_failure = get_time_sec();
+ 		curr_gw_data->gw_node->gw_failure++;
+ 
+ 		goto udp_out;
+@@ -378,7 +378,7 @@ after_incoming_packet:
+ 				addr_to_string(my_tun_addr, my_str, sizeof(my_str));
+ 				debug_output(3, "Gateway client - disconnecting from unresponsive gateway (%s): could not refresh IP lease \n", gw_str);
+ 
+-				curr_gw_data->gw_node->last_failure = current_time;
++				curr_gw_data->gw_node->last_failure = get_time_sec();
+ 				curr_gw_data->gw_node->gw_failure++;
+ 				break;
+ 
+@@ -392,7 +392,7 @@ after_incoming_packet:
+ 
+ 			debug_output(3, "Gateway client - disconnecting from unresponsive gateway (%s): gateway seems to be a blackhole \n", gw_str);
+ 
+-			curr_gw_data->gw_node->last_failure = current_time;
++			curr_gw_data->gw_node->last_failure = get_time_sec();
+ 			curr_gw_data->gw_node->gw_failure++;
+ 
+ 			break;
+--- a/types.h
++++ b/types.h
+@@ -78,7 +78,7 @@ struct gw_node {
+ 	struct orig_node *orig_node;
+ 	uint16_t gw_port;
+ 	uint16_t gw_failure;
+-	uint32_t last_failure;
++	uint32_t last_failure;    /* in seconds, milliseconds would wrap after 49.7 days */
+ 	uint32_t deleted;
+ };
+ 

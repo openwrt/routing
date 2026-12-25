@@ -1,0 +1,139 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:43:14 +0100
+Subject: [PATCH] batmand: Fix wrong routes to announced networks
+
+When one of several nodes stopped announcing a network,
+_hna_global_del() took the route over this node for the one in use. If
+another node had become the best one meanwhile, the kernel kept a wrong
+route besides the right one.
+
+When a node moved to another neighbour and changed its networks with the
+same packet, this change was only used with the next packet. If it
+stopped announcing them, the routes over the old neighbour stayed. Move
+the routes first and then handle the change.
+
+A neighbour can be heard on more than one interface. When the best node
+for a network changed, only the address of the neighbour was compared, so
+the route could stay on the wrong interface. Compare the interface too.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ hna.c | 38 ++++++++++++++++++++++----------------
+ 1 file changed, 22 insertions(+), 16 deletions(-)
+
+--- a/hna.c
++++ b/hna.c
+@@ -316,6 +316,12 @@ void hna_local_update_routes(struct hna_
+ 	hna_local_update_nat(hna_local_entry->addr, hna_local_entry->netmask, route_action);
+ }
+ 
++/* a neighbour can be heard on more than one interface */
++static int same_next_hop(struct neigh_node *a, struct neigh_node *b)
++{
++	return ((a->addr == b->addr) && (a->if_incoming == b->if_incoming));
++}
++
+ static void _hna_global_add(struct orig_node *orig_node, struct hna_element *hna_element)
+ {
+ 	struct hna_global_entry *hna_global_entry;
+@@ -386,7 +392,7 @@ static void _hna_global_add(struct orig_
+ 		 * which does not require any routing table changes
+ 		 */
+ 		if ((old_orig_node) &&
+-			(hna_global_entry->curr_orig_node->router->addr == old_orig_node->router->addr))
++			(same_next_hop(hna_global_entry->curr_orig_node->router, old_orig_node->router)))
+ 			return;
+ 
+ 		add_del_route(hna_element->addr, hna_element->netmask, orig_node->router->addr,
+@@ -411,12 +417,15 @@ static void _hna_global_del(struct orig_
+ 	struct list_head *list_pos, *list_pos_tmp, *prev_list_head;
+ 	struct hna_global_entry *hna_global_entry;
+ 	struct hna_orig_ptr *hna_orig_ptr = NULL;
++	struct orig_node *old_orig_node;
+ 
+ 	hna_global_entry = ((struct hna_global_entry *)hash_find(hna_global_hash, hna_element));
+ 
+ 	if (!hna_global_entry)
+ 		return;
+ 
++	/* the route in use, it does not have to be the one over orig_node */
++	old_orig_node = hna_global_entry->curr_orig_node;
+ 	hna_global_entry->curr_orig_node = NULL;
+ 
+ 	prev_list_head = (struct list_head *)&hna_global_entry->orig_list;
+@@ -444,7 +453,7 @@ static void _hna_global_del(struct orig_
+ 		 * if we delete one orig node towards the HNA but we switch to an alternative
+ 		 * which is reachable via the same next hop no routing table changes are necessary
+ 		 */
+-		if (hna_global_entry->curr_orig_node->router->addr == orig_node->router->addr)
++		if (same_next_hop(hna_global_entry->curr_orig_node->router, old_orig_node->router))
+ 			return;
+ 
+ 		add_del_route(hna_element->addr, hna_element->netmask, hna_global_entry->curr_orig_node->router->addr,
+@@ -454,10 +463,10 @@ static void _hna_global_del(struct orig_
+ 					BATMAN_RT_TABLE_NETWORKS, ROUTE_TYPE_UNICAST, ROUTE_ADD);
+ 	}
+ 
+-	add_del_route(hna_element->addr, hna_element->netmask, orig_node->router->addr,
+-				orig_node->router->if_incoming->addr.sin_addr.s_addr,
+-				orig_node->router->if_incoming->if_index,
+-				orig_node->router->if_incoming->dev,
++	add_del_route(hna_element->addr, hna_element->netmask, old_orig_node->router->addr,
++				old_orig_node->router->if_incoming->addr.sin_addr.s_addr,
++				old_orig_node->router->if_incoming->if_index,
++				old_orig_node->router->if_incoming->dev,
+ 				BATMAN_RT_TABLE_NETWORKS, ROUTE_TYPE_UNICAST, ROUTE_DEL);
+ 
+ 	/* if no alternative route is available remove the HNA entry completely */
+@@ -550,12 +559,6 @@ void hna_global_update(struct orig_node
+ 	int i, num_elements, old_hna_len;
+ 	unsigned char *old_hna;
+ 
+-	/* orig node stopped announcing any networks */
+-	if ((orig_node->hna_buff) && ((new_hna == NULL) || (new_hna_len == 0))) {
+-		hna_global_del(orig_node);
+-		return;
+-	}
+-
+ 	/* orig node started to announce networks */
+ 	if ((!orig_node->hna_buff) && ((new_hna != NULL) || (new_hna_len != 0))) {
+ 		hna_global_add(orig_node, new_hna, new_hna_len);
+@@ -564,8 +567,7 @@ void hna_global_update(struct orig_node
+ 
+ 	/**
+ 	 * next hop router changed - no need to change the global hna hash
+-	 * we just have to make sure that the best orig node is still in place
+-	 * NOTE: we may miss a changed HNA here which we will update with the next packet
++	 * we just have to move the routes, a changed HNA is handled below
+ 	 */
+ 	if (old_router != orig_node->router) {
+ 		num_elements = orig_node->hna_buff_len / sizeof(struct hna_element);
+@@ -598,13 +600,17 @@ void hna_global_update(struct orig_node
+ 				old_router->if_incoming->dev,
+ 				BATMAN_RT_TABLE_NETWORKS, ROUTE_TYPE_UNICAST, ROUTE_DEL);
+ 		}
++	}
+ 
++	/* orig node stopped announcing any networks */
++	if ((orig_node->hna_buff) && ((new_hna == NULL) || (new_hna_len == 0))) {
++		hna_global_del(orig_node);
+ 		return;
+ 	}
+ 
+ 	/**
+ 	 * check if the buffers even changed. if its still the same, there is no need to
+-	 * update the routes. if the router changed, then we have to update all the routes
++	 * update the routes.
+ 	 * NOTE: no NULL pointer checking here because memcmp() just returns if n == 0
+ 	 */
+ 	if ((orig_node->hna_buff_len == new_hna_len) && (memcmp(orig_node->hna_buff, new_hna, new_hna_len) == 0))
+@@ -687,7 +693,7 @@ void hna_global_check_tq(struct orig_nod
+ 		 * if we change the orig node towards the HNA we may still route via the same next hop
+ 		 * which does not require any routing table changes
+ 		 */
+-		if (hna_global_entry->curr_orig_node->router->addr == orig_node->router->addr)
++		if (same_next_hop(hna_global_entry->curr_orig_node->router, orig_node->router))
+ 			goto set_orig_node;
+ 
+ 		add_del_route(e->addr, e->netmask, orig_node->router->addr,

@@ -1,0 +1,34 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 02:00:00 +0100
+Subject: [PATCH] CryptoAuth: initialize the whole nonce
+
+Only the first 8 of its 24 bytes were initialized. GCC cleared the rest
+of the union as well up to version 14. GCC 15 does not, so both sides used
+random bytes from their stack and could not decrypt any data packet.
+
+Not upstream. cjdns 22.3 removed this file, the code is written in Rust
+there.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+--- a/crypto/CryptoAuth.c
++++ b/crypto/CryptoAuth.c
+@@ -247,7 +247,7 @@ static inline Gcc_USE_RET int decrypt(ui
+     union {
+         uint32_t ints[2];
+         uint8_t bytes[24];
+-    } nonceAs = { .ints = {0, 0} };
++    } nonceAs = { .bytes = {0} };
+     nonceAs.ints[!isInitiator] = Endian_hostToLittleEndian32(nonce);
+ 
+     return decryptRndNonce(nonceAs.bytes, msg, secret);
+@@ -269,7 +269,7 @@ static inline void encrypt(uint32_t nonc
+     union {
+         uint32_t ints[2];
+         uint8_t bytes[24];
+-    } nonceAs = { .ints = {0, 0} };
++    } nonceAs = { .bytes = {0} };
+     nonceAs.ints[isInitiator] = Endian_hostToLittleEndian32(nonce);
+ 
+     encryptRndNonce(nonceAs.bytes, msg, secret);

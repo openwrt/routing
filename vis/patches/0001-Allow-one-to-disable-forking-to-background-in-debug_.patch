@@ -1,10 +1,15 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
 From: Sven Eckelmann <sven@narfation.org>
 Date: Sun, 1 Dec 2013 14:39:00 +0100
-Subject: Allow one to disable forking to background in debug_mode 0
+Subject: [PATCH] Allow one to disable forking to background in debug_mode 0
 
+This is batmand commit 2f62b17d4132 for vis. It was never applied to the
+upstream vis.
+
+Link: https://git.open-mesh.org/batmand.git/commit/?id=2f62b17d4132f82c4716b672101eb7faa916192a
 ---
- posix/init.c | 19 ++++++++++++++-----
- 1 file changed, 14 insertions(+), 5 deletions(-)
+ vis.c | 11 +++++++++--
+ 1 file changed, 9 insertions(+), 2 deletions(-)
 
 --- a/vis.c
 +++ b/vis.c
@@ -33,24 +38,24 @@ Subject: Allow one to disable forking to background in debug_mode 0
  
  		switch( optchar ) {
  
-@@ -773,6 +775,11 @@ int main( int argc, char **argv ) {
- 				selected_formats |= json;
+@@ -774,6 +776,11 @@ int main( int argc, char **argv ) {
  				found_args++;
  				break;
-+ 
+ 
 +			case 'D':
 +				no_detach = 1;
 +				found_args++;
 +				break;
- 
++
  			default:
  				print_usage();
-@@ -891,7 +898,7 @@ int main( int argc, char **argv ) {
- 
- 
+ 				exit(EXIT_SUCCESS);
+@@ -893,7 +900,7 @@ int main( int argc, char **argv ) {
  	/* daemonize */
--	if ( debug_level == 0 ) {
-+	if ( debug_level == 0 && !no_detach) {
+ 	if ( debug_level == 0 ) {
  
- 		if ( my_daemon() < 0 )
+-		if ( my_daemon() < 0 )
++		if ( !no_detach && my_daemon() < 0 )
  			exit_error( "Error - can't fork to background: %s\n", strerror(errno) );
+ 
+ 		openlog( "vis_server", LOG_PID, LOG_DAEMON );

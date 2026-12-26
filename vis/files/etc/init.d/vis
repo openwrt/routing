@@ -2,29 +2,104 @@
 START=90
 USE_PROCD=1
 
+STATE_DIR=/var/run/vis
+
+# Writes a message to the log, but only once until the service is stopped.
+log_once() {
+	grep -qsxF "$2" "$STATE_DIR/.messages" && return
+
+	echo "$2" >> "$STATE_DIR/.messages"
+	logger -t vis -p "daemon.$1" "$2"
+}
+
+# Sets device to the device with this name, or to the device of the network
+# with this name if there is no such device with an IPv4 address. Its index
+# and address are saved in a file, and procd restarts the daemon when this
+# file has changed.
+get_device() {
+	local name="$1"
+	local network_device
+	local addr
+
+	network_get_device network_device "$name"
+	for device in "$name" "${network_device:-$name}"; do
+		addr="$(ip -4 -o addr show dev "${device%%:*}" label "$device" 2>/dev/null)"
+		[ -z "$addr" ] || break
+	done
+	[ -n "$addr" ] || return 1
+
+	# only the index and the address matter, vis does not use the netmask
+	set -- $addr
+	echo "$device ${1%:} ${4%/*}" > "$STATE_DIR/$name"
+}
+
 vis_start() {
 	local config="$1"
+	local enabled
 	local interface
+	local name
+	local device
+	local devices
+	local files
 
-	[ "$config" = "general" ] || return 1
-
-	config_get interface "$config" interface
-	if [ "$interface" = "" ]; then
-		echo $1 Error, you must specify at least a network interface
+	if [ "$config" != "general" ]; then
+		log_once warn "Section $config is ignored, only the section general is used"
 		return 1
 	fi
 
-	procd_open_instance "${config}"
-	procd_set_param command /usr/sbin/vis
-	procd_append_param command -D
-	procd_append_param command ${interface}
-	procd_set_param netdev $interface
+	config_get_bool enabled "$config" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get interface "$config" interface
+	if [ -z "$interface" ]; then
+		log_once err "Section $config has no interface"
+		return 1
+	fi
+
+	for name in $interface; do
+		# vis exits when one of its interfaces has no address
+		if ! get_device "$name"; then
+			log_once warn "Interface $name has no IPv4 address and is not used"
+			continue
+		fi
+
+		# a network and its device can both be in the config
+		case " $devices " in *" $device "*) continue ;; esac
+
+		devices="$devices $device"
+		files="$files $STATE_DIR/$name"
+	done
+	[ -n "$devices" ] || return 1
+
+	procd_open_instance "$config"
+	procd_set_param command /usr/sbin/vis -D $devices
+	procd_set_param file $files
+	procd_set_param user vis
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
 	procd_close_instance
 }
 
 start_service() {
+	. /lib/functions/network.sh
+
+	# exists until the service is stopped
+	mkdir -p "$STATE_DIR"
+
 	config_load "vis"
 	config_foreach vis_start vis
+}
+
+stop_service() {
+	rm -rf "$STATE_DIR"
+}
+
+reload_service() {
+	# procd runs a delayed reload even when the service was stopped meanwhile
+	[ -d "$STATE_DIR" ] || return 0
+
+	start
 }
 
 service_triggers() {

@@ -1,0 +1,63 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:24:35 +0100
+Subject: [PATCH] vis: Free secondary interfaces that have expired
+
+hash_remove() returns the entry it took out of the hash, but nobody freed
+it. Every secondary interface that expired left some memory behind.
+
+An interface can also move to another node. Remove only the entry that
+belongs to the node that is cleaned up, so that the other one keeps it.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 22 ++++++++++++++++++----
+ 1 file changed, 18 insertions(+), 4 deletions(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -328,6 +328,22 @@ void clean_buffer() {
+ 
+ 
+ 
++/* removes a secondary interface from the hash, unless another node had it first */
++static void remove_secif( struct node *orig_node, unsigned int addr ) {
++
++	struct secif *secif = (struct secif *)hash_find( secif_hash, &addr );
++
++	if ( secif != NULL && secif->orig == orig_node ) {
++
++		hash_remove( secif_hash, &addr );
++		debugFree( secif, 2020 );
++
++	}
++
++}
++
++
++
+ void write_data_in_buffer() {
+ 
+ 	struct neighbour *neigh, *tmp_neigh;
+@@ -481,8 +497,7 @@ void write_data_in_buffer() {
+ 
+ 					} else {
+ 
+-						/* remove secondary interface from hash */
+-						hash_remove( secif_hash, &secif_lst->addr );
++						remove_secif( orig_node, secif_lst->addr );
+ 
+ 						list_del( prev_list_head, list_pos, &orig_node->secif_list );
+ 
+@@ -530,8 +545,7 @@ void write_data_in_buffer() {
+ 
+ 					secif_lst = list_entry( list_pos, struct secif_lst, list );
+ 
+-					/* remove secondary interface from hash */
+-					hash_remove( secif_hash, &secif_lst->addr );
++					remove_secif( orig_node, secif_lst->addr );
+ 
+ 					debugFree( secif_lst, 2009 );
+ 

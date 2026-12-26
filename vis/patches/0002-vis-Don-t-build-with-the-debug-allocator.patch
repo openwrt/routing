@@ -1,0 +1,26 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:24:21 +0100
+Subject: [PATCH] vis: Don't build with the debug allocator
+
+The allocator keeps lists of all allocations without a lock, although
+several threads use it, so vis exited at random with "Double free
+detected" or crashed.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ Makefile | 1 -
+ 1 file changed, 1 deletion(-)
+
+--- a/Makefile
++++ b/Makefile
+@@ -24,7 +24,6 @@ OBJ = allocate.o hash.o list-batman.o vi
+ 
+ # vis flags and options
+ CFLAGS +=	-pedantic -Wall -W -std=gnu99 -MD
+-CPPFLAGS +=	-DDEBUG_MALLOC -DMEMORY_USAGE
+ LDLIBS +=	-lpthread
+ 
+ # disable verbose output

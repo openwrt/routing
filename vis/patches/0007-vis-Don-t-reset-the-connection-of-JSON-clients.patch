@@ -1,0 +1,47 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 01:53:32 +0100
+Subject: [PATCH] vis: Don't reset the connection of JSON clients
+
+The JSON output starts with an HTTP header, but vis never read the
+request of the client. Closing a socket with unread data resets the
+connection, and the client may lose the end of the document. Read the
+request before the socket is closed, in what is left of the ten seconds.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 13 ++++++++++++-
+ 1 file changed, 12 insertions(+), 1 deletion(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -709,8 +709,9 @@ void *tcp_server( void *arg ) {
+ 	struct thread_data *thread_data = ((struct thread_data*) arg);
+ 	buffer_t *buffer;
+ 	uint32_t last_number = 0;
+-	int64_t deadline;
++	int64_t deadline = 0;
+ 	int sent;
++	char request[1024];
+ 
+ 	while ( !is_aborted() ) {
+ 
+@@ -737,6 +738,16 @@ void *tcp_server( void *arg ) {
+ 	if ( debug_level > 0 )
+ 		debug_output( "TCP client has left: %s \n", thread_data->ip );
+ 
++	/* closing a socket with an unread HTTP request would reset the connection */
++	if ( thread_data->format == json ) {
++
++		shutdown( thread_data->socket, SHUT_WR );
++
++		while ( wait_for_client( thread_data->socket, POLLIN, deadline )
++			&& recv( thread_data->socket, request, sizeof(request), MSG_DONTWAIT ) > 0 );
++
++	}
++
+ 	close( thread_data->socket );
+ 	debugFree( arg, 2011 );
+ 	count_tcp_clients( -1 );

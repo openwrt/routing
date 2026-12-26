@@ -1,0 +1,107 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 01:53:32 +0100
+Subject: [PATCH] vis: Limit the number of TCP clients
+
+Every connection got a thread and nothing checked if accept() or
+pthread_create() had failed. When the file descriptors ran out, the
+waiting connection made the main loop start useless threads as fast as
+it could. Accept up to 64 clients and handle both errors.
+
+Not sent upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ vis.c | 42 +++++++++++++++++++++++++++++++++++++++++-
+ vis.h |  2 ++
+ 2 files changed, 43 insertions(+), 1 deletion(-)
+
+--- a/vis.c
++++ b/vis.c
+@@ -61,6 +61,9 @@ buffer_t *fillme = NULL;
+ /* protects current, first and the counter and next of every buffer */
+ static pthread_mutex_t buffer_mutex = PTHREAD_MUTEX_INITIALIZER;
+ 
++static int32_t tcp_clients = 0;
++static pthread_mutex_t tcp_clients_mutex = PTHREAD_MUTEX_INITIALIZER;
++
+ static int8_t stop;
+ uint8_t debug_level = 0;
+ static int no_detach = 0;
+@@ -127,6 +130,20 @@ int8_t is_aborted() {
+ 	return stop != 0;
+ }
+ 
++/* changes the number of TCP clients and returns it */
++static int32_t count_tcp_clients( int32_t change ) {
++
++	int32_t clients;
++
++	pthread_mutex_lock( &tcp_clients_mutex );
++	tcp_clients += change;
++	clients = tcp_clients;
++	pthread_mutex_unlock( &tcp_clients_mutex );
++
++	return clients;
++
++}
++
+ int32_t orig_comp(void *data1, void *data2)
+ {
+ 	return (memcmp(data1, data2, 4) == 0 ? 1 : 0);
+@@ -722,6 +739,7 @@ void *tcp_server( void *arg ) {
+ 
+ 	close( thread_data->socket );
+ 	debugFree( arg, 2011 );
++	count_tcp_clients( -1 );
+ 
+ 	return NULL;
+ 
+@@ -743,13 +761,35 @@ void create_tcp_server ( int32_t socket,
+ 	len_inet = sizeof(addr_client);
+ 	thread_data->socket = accept( socket, (struct sockaddr*)&addr_client, &len_inet );
+ 
++	if ( thread_data->socket < 0 ) {
++
++		debug_output( "Error - could not accept TCP client: %s \n", strerror( errno ) );
++		debugFree( thread_data, 2022 );
++
++		/* the client is still in the queue, so do not try again at once */
++		sleep(1);
++		return;
++
++	}
++
+ 	addr_to_string( addr_client.sin_addr.s_addr, thread_data->ip, sizeof(thread_data->ip) );
+ 
+ 	if ( debug_level > 0 )
+ 		debug_output( "New TCP client connected: %s \n", thread_data->ip );
+ 
+ 
+-	pthread_create( &tcp_server_thread, NULL, &tcp_server, thread_data );
++	if ( count_tcp_clients( 1 ) > MAX_TCP_CLIENTS || pthread_create( &tcp_server_thread, NULL, &tcp_server, thread_data ) != 0 ) {
++
++		if ( debug_level > 0 )
++			debug_output( "TCP client rejected: %s \n", thread_data->ip );
++
++		close( thread_data->socket );
++		debugFree( thread_data, 2023 );
++		count_tcp_clients( -1 );
++		return;
++
++	}
++
+ 	pthread_detach( tcp_server_thread );
+ }
+ 
+--- a/vis.h
++++ b/vis.h
+@@ -48,6 +48,8 @@
+ #define DOT_DRAW_PORT 2004
+ #define JSON_PORT 2005
+ 
++#define MAX_TCP_CLIENTS 64
++
+ /* milliseconds that a TCP client has for one graph */
+ #define TCP_TIMEOUT 10000
+ 

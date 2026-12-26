@@ -1,0 +1,81 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Sat, 26 Dec 2026 09:54:16 +0100
+Subject: [PATCH] batmand: Don't lose commands for the policy routing script
+
+The pipe to the script is non-blocking. When the script does not read fast
+enough and the pipe is full, a command is dropped, but add_del_route() and
+add_del_rule() still returned success. So update_interface_rules() did not
+try it again, and a local network could stay without its rule.
+
+Return an error in this case. A command is also written at once now, because
+dprintf() may split a long one and then only the first part of it arrives.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/route.c | 26 +++++++++++++++++++-------
+ 1 file changed, 19 insertions(+), 7 deletions(-)
+
+--- a/linux/route.c
++++ b/linux/route.c
+@@ -72,6 +72,18 @@ static const char *rule_type_to_string_s
+ #endif
+ 
+ 
++/* the script gets the whole command or nothing of it, returns -1 if it could not take the command */
++static int send_to_script(const char *command)
++{
++	ssize_t len = strlen(command);
++
++	if (write(policy_routing_pipe, command, len) == len)
++		return 1;
++
++	debug_output(3, "Error - can't send a command to the policy routing script: %s\n", strerror(errno));
++	return -1;
++}
++
+ /***
+  *
+  * route types: 0 = UNICAST, 1 = THROW, 2 = UNREACHABLE
+@@ -86,7 +98,7 @@ int add_del_route(uint32_t dest, uint8_t
+ {
+ 	struct rtentry route;
+ 	struct sockaddr_in *addr;
+-	char str1[16], str2[16], str3[16];
++	char buf[256], str1[16], str2[16], str3[16];
+ 	int sock, res;
+ 
+ 	inet_ntop(AF_INET, &dest, str1, sizeof (str1));
+@@ -94,8 +106,8 @@ int add_del_route(uint32_t dest, uint8_t
+ 	inet_ntop(AF_INET, &src_ip, str3, sizeof(str3));
+ 
+ 	if (policy_routing_script != NULL) {
+-		dprintf(policy_routing_pipe, "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
+-		return 1;
++		snprintf(buf, sizeof(buf), "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
++		return send_to_script(buf);
+ 	}
+ 
+ 	/* ignore non-unicast routes as we can't handle them */
+@@ -230,8 +242,8 @@ int add_del_route(uint32_t dest, uint8_t
+ 	inet_ntop(AF_INET, &src_ip, str3, sizeof(str3));
+ 
+ 	if (policy_routing_script != NULL) {
+-		dprintf(policy_routing_pipe, "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
+-		return 1;
++		snprintf(buf, sizeof(buf), "ROUTE %s %s %s %i %s %s %i %s %i\n", (route_action == ROUTE_DEL ? "del" : "add"), route_type_to_string_script[route_type], str1, netmask, str2, str3, ifi, dev, rt_table);
++		return send_to_script(buf);
+ 	}
+ 
+ 	/* adding default route */
+@@ -429,8 +441,8 @@ int add_del_rule(uint32_t network, uint8
+ 	inet_ntop(AF_INET, &network, str1, sizeof (str1));
+ 
+ 	if (policy_routing_script != NULL) {
+-		dprintf(policy_routing_pipe, "RULE %s %s %s %i %s %s %u %s %i\n", (rule_action == RULE_DEL ? "del" : "add"), rule_type_to_string[rule_type], str1, netmask, "unused", "unused", prio, iif, rt_table);
+-		return 1;
++		snprintf(buf, sizeof(buf), "RULE %s %s %s %i %s %s %u %s %i\n", (rule_action == RULE_DEL ? "del" : "add"), rule_type_to_string[rule_type], str1, netmask, "unused", "unused", prio, iif, rt_table);
++		return send_to_script(buf);
+ 	}
+ 
+ 

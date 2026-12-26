@@ -1,0 +1,268 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Sat, 26 Dec 2026 10:07:35 +0100
+Subject: [PATCH] batmand: Announce a gateway only while its tunnel works
+
+The thread of the gateway ended when it could not create its tunnel, for
+example because the first interface did not exist yet, or when the tunnel
+was removed later. Its socket stayed open, so the node still announced
+itself as a gateway. The clients that chose it got no answer, and only a
+restart of the daemon helped.
+
+Now the gateway is started when the first interface is there. The main
+thread waits until the tunnel works, and it notices when the thread ends.
+The node is announced as a gateway only in between. After an error the
+gateway is started again 30 seconds later. A running daemon that could not
+open the socket of the gateway gave up before, now it tries again too.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ batman.c       |  8 ++++++--
+ os.h           |  6 ++++++
+ posix/init.c   | 12 +++++++++++-
+ posix/posix.c  | 53 ++++++++++++++++++++++++++++++++++++++++++++++----
+ posix/tunnel.c | 34 ++++++++++++++++++++++++++------
+ 5 files changed, 100 insertions(+), 13 deletions(-)
+
+--- a/batman.c
++++ b/batman.c
+@@ -653,7 +653,7 @@ static void generate_vis_packet(void)
+ 	memcpy(&((struct vis_packet *)vis_packet)->sender_ip, (unsigned char *)&(((struct batman_if *)if_list.next)->addr.sin_addr.s_addr), 4);
+ 
+ 	((struct vis_packet *)vis_packet)->version = VIS_COMPAT_VERSION;
+-	((struct vis_packet *)vis_packet)->gw_class = gateway_class;
++	((struct vis_packet *)vis_packet)->gw_class = ((struct batman_if *)if_list.next)->out.gwflags;
+ 	((struct vis_packet *)vis_packet)->tq_max = TQ_MAX_VALUE;
+ 
+ 	/* neighbor list */
+@@ -807,11 +807,15 @@ int8_t batman(void)
+ 		batman_if->out.version = COMPAT_VERSION;
+ 		batman_if->out.flags = 0x00;
+ 		batman_if->out.ttl = (batman_if->if_num > 0 ? 2 : TTL);
+-		batman_if->out.gwflags = (batman_if->if_num > 0 ? 0 : gateway_class);
++		batman_if->out.gwflags = 0;
+ 		batman_if->out.seqno = 1;
+ 		batman_if->out.gwport = htons(GW_PORT);
+ 		batman_if->out.tq = TQ_MAX_VALUE;
+ 
++		/* sets the gateway flags, so they are right in the first message already */
++		if (batman_if->if_num == 0)
++			update_tunnel();
++
+ 		schedule_own_packet(batman_if);
+ 	}
+ 
+--- a/os.h
++++ b/os.h
+@@ -86,6 +86,10 @@ int8_t bind_to_iface( int32_t sock, cons
+ int is_wifi_interface(char *dev, int fd);
+ 
+ /* posix.c */
++#define GATEWAY_STARTING 0
++#define GATEWAY_READY 1
++#define GATEWAY_ENDED 2
++
+ void print_animation( void );
+ void del_default_route(void);
+ void add_default_route(void);
+@@ -93,6 +97,8 @@ void request_new_gateway(void);
+ void update_tunnel(void);
+ int8_t tunnel_is_stopped(struct curr_gw_data *curr_gw_data);
+ int8_t gateway_is_stopped(void);
++void set_gateway_state(int8_t state);
++void wait_for_gateway(void);
+ void tunnel_has_ended(struct curr_gw_data *curr_gw_data, int8_t failed);
+ int8_t receive_packet(unsigned char *packet_buff, int32_t packet_buff_len, int16_t *packet_len, uint32_t *neigh, uint32_t timeout, struct batman_if **if_incoming);
+ int8_t send_udp_packet(unsigned char *packet_buff, int packet_buff_len, struct sockaddr_in *broad, int send_sock, struct batman_if *batman_if);
+--- a/posix/init.c
++++ b/posix/init.c
+@@ -1048,7 +1048,7 @@ void check_active_interfaces(void)
+ 
+ 
+ 
+-/* returns -1 when the gateway can't be started */
++/* returns -1 when the gateway can't be started, update_tunnel() looks whether its thread got the tunnel */
+ int8_t init_interface_gw (void) {
+ 
+ 	int32_t sock_opts, res;
+@@ -1073,6 +1073,15 @@ int8_t init_interface_gw (void) {
+ 
+ 	}
+ 
++	/* nobody could reach the gateway yet, update_tunnel() starts it as soon as the interface is there */
++	if (!batman_if->if_active) {
++
++		close(batman_if->udp_tunnel_sock);
++		batman_if->udp_tunnel_sock = 0;
++		return 0;
++
++	}
++
+ 	/* make udp socket non blocking */
+ 	sock_opts = fcntl( batman_if->udp_tunnel_sock, F_GETFL, 0 );
+ 	fcntl( batman_if->udp_tunnel_sock, F_SETFL, sock_opts | O_NONBLOCK );
+@@ -1084,6 +1093,7 @@ int8_t init_interface_gw (void) {
+ 
+ 	}
+ 
++	wait_for_gateway();
+ 	return 0;
+ 
+ error:
+--- a/posix/posix.c
++++ b/posix/posix.c
+@@ -61,6 +61,8 @@ static struct curr_gw_data *tunnel = NUL
+ static pthread_mutex_t tunnel_mutex = PTHREAD_MUTEX_INITIALIZER;
+ static int8_t new_gateway_requested = 0;
+ static int8_t gateway_stopped = 0;
++static int8_t gateway_state = GATEWAY_STARTING;
++static pthread_cond_t gateway_state_cond = PTHREAD_COND_INITIALIZER;
+ 
+ /* only this thread cleans up and waits for the others */
+ static pthread_t main_thread;
+@@ -333,6 +335,26 @@ int8_t gateway_is_stopped(void)
+ 	return stopped || is_aborted();
+ }
+ 
++/* called by the thread of the gateway when its tunnel is there and when it ends */
++void set_gateway_state(int8_t state)
++{
++	pthread_mutex_lock(&tunnel_mutex);
++	gateway_state = state;
++	pthread_cond_signal(&gateway_state_cond);
++	pthread_mutex_unlock(&tunnel_mutex);
++}
++
++/* called by the main thread, returns when the tunnel of the gateway is there or can't be created */
++void wait_for_gateway(void)
++{
++	pthread_mutex_lock(&tunnel_mutex);
++
++	while (gateway_state == GATEWAY_STARTING)
++		pthread_cond_wait(&gateway_state_cond, &tunnel_mutex);
++
++	pthread_mutex_unlock(&tunnel_mutex);
++}
++
+ /* the last thing the tunnel thread does, curr_gw_data is freed after this */
+ void tunnel_has_ended(struct curr_gw_data *curr_gw_data, int8_t failed)
+ {
+@@ -426,8 +448,9 @@ static void join_tunnel(void)
+ /* called once per second */
+ void update_tunnel(void)
+ {
++	static uint8_t gateway_pause = 0;
+ 	struct batman_if *batman_if = (struct batman_if *)if_list.next;
+-	int8_t requested, ended;
++	int8_t requested, ended, gateway_ended;
+ 
+ 	pthread_mutex_lock(&tunnel_mutex);
+ 	requested = new_gateway_requested;
+@@ -441,11 +464,32 @@ void update_tunnel(void)
+ 	if (ended)
+ 		join_tunnel();
+ 
++	if (gateway_pause > 0)
++		gateway_pause--;
++
+ 	/* the tunnels of a client and of a gateway need the same port and the device gate0 */
+-	if (gateway_class == 0)
++	if (gateway_class == 0) {
++
+ 		del_gw_interface();
+-	else if ((tunnel == NULL) && (batman_if->udp_tunnel_sock == 0) && (init_interface_gw() < 0))
+-		gateway_class = 0;	/* go on as an ordinary node */
++		gateway_pause = 0;
++
++	} else if ((tunnel == NULL) && (batman_if->if_active) && (batman_if->udp_tunnel_sock == 0) && (gateway_pause == 0) && (init_interface_gw() < 0)) {
++
++		gateway_pause = 30;
++
++	}
++
++	pthread_mutex_lock(&tunnel_mutex);
++	gateway_ended = (gateway_state == GATEWAY_ENDED);
++	pthread_mutex_unlock(&tunnel_mutex);
++
++	/* after an error this is an ordinary node, the gateway is started again in 30 seconds */
++	if (gateway_ended) {
++
++		del_gw_interface();
++		gateway_pause = 30;
++
++	}
+ 
+ 	batman_if->out.gwflags = (batman_if->udp_tunnel_sock > 0 ? gateway_class : 0);
+ 
+@@ -589,6 +633,7 @@ void del_gw_interface(void)
+ 		close(batman_if->udp_tunnel_sock);
+ 
+ 		gateway_stopped = 0;
++		gateway_state = GATEWAY_STARTING;
+ 		batman_if->listen_thread_id = 0;
+ 		batman_if->udp_tunnel_sock = 0;
+ 
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -556,7 +556,8 @@ static int choose_vip(void *data, int32_
+ 
+ }
+ 
+-void *gw_listen(void *BATMANUNUSED(arg)) {
++/* returns when the gateway is stopped or after an error */
++static void run_gateway(void) {
+ 
+ 	struct batman_if *batman_if = (struct batman_if *)if_list.next;
+ 	struct timeval tv;
+@@ -590,17 +591,25 @@ void *gw_listen(void *BATMANUNUSED(arg))
+ 	INIT_LIST_HEAD_FIRST(free_ip_list);
+ 
+ 	if (add_dev_tun(batman_if, *(uint32_t *)my_tun_ip, tun_dev, sizeof(tun_dev), &tun_fd, &tun_ifi) < 0)
+-		return NULL;
++		return;
+ 
+-	if (NULL == ( wip_hash = hash_new(128, compare_wip, choose_wip)))
+-		return NULL;
++	if (NULL == ( wip_hash = hash_new(128, compare_wip, choose_wip))) {
++		del_dev_tun(tun_fd);
++		return;
++	}
+ 
+ 	if (NULL == (vip_hash = hash_new(128, compare_vip, choose_vip))) {
+ 		hash_destroy(wip_hash);
+-		return NULL;
++		del_dev_tun(tun_fd);
++		return;
+ 	}
+ 
++	/* batman() changes this for new devices, but at the start the tunnel is there before that */
++	set_rp_filter(0, tun_dev);
++	set_send_redirects(0, tun_dev);
++
+ 	add_del_route(*(uint32_t *)my_tun_ip, 16, 0, 0, tun_ifi, tun_dev, 254, ROUTE_TYPE_UNICAST, ROUTE_ADD);
++	set_gateway_state(GATEWAY_READY);
+ 
+ 
+ 	FD_ZERO(&wait_sockets);
+@@ -842,7 +851,20 @@ cleanup:
+ 
+ 	}
+ 
+-	return NULL;
++}
+ 
++/* the main thread may wait for this, so it also runs when restore_and_exit() ends the thread */
++static void gateway_has_ended(void *BATMANUNUSED(arg))
++{
++	set_gateway_state(GATEWAY_ENDED);
++}
++
++void *gw_listen(void *BATMANUNUSED(arg))
++{
++	pthread_cleanup_push(gateway_has_ended, NULL);
++	run_gateway();
++	pthread_cleanup_pop(1);
++
++	return NULL;
+ }
+ 

@@ -1,0 +1,24 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 01:35:44 +0100
+Subject: [PATCH] batmand: Remove the TCPMSS rule when the tunnel is closed
+
+del_nat_rule() ran the command that adds the TCPMSS rule, so every
+closed tunnel left two of these rules behind instead of none.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ linux/tun.c | 2 +-
+ 1 file changed, 1 insertion(+), 1 deletion(-)
+
+--- a/linux/tun.c
++++ b/linux/tun.c
+@@ -123,7 +123,7 @@ void del_nat_rule(char *dev) {
+ 	sprintf(cmd, IPTABLES_DEL_MASQ, dev);
+ 	exec_iptables_rule(cmd, ROUTE_DEL);
+ 
+-	sprintf(cmd, IPTABLES_ADD_MSS, dev);
++	sprintf(cmd, IPTABLES_DEL_MSS, dev);
+ 	exec_iptables_rule(cmd, ROUTE_DEL);
+ }
+ 

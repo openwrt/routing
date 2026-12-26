@@ -1,0 +1,76 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 05:42:56 +0100
+Subject: [PATCH] batmand: Don't take other packets for the tunnel address
+
+After a change of the gateway, traffic from the last one could arrive
+before the answer of the new one. get_tun_ip() took the start of such a
+packet as the address, for example 69.0.0.128, and the new tunnel carried
+nothing.
+
+Ignore every packet that is not an answer with a complete address, and
+wait for the rest of the 250 ms. The request gets its own buffer, because
+the answer is received into the other one.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ posix/tunnel.c | 26 +++++++++++++++-----------
+ 1 file changed, 15 insertions(+), 11 deletions(-)
+
+--- a/posix/tunnel.c
++++ b/posix/tunnel.c
+@@ -91,28 +91,33 @@ static int8_t get_tun_ip(struct sockaddr
+ {
+ 	struct sockaddr_in sender_addr;
+ 	struct timeval tv;
+-	unsigned char buff[100];
++	unsigned char buff[100], request[100] = { TUNNEL_IP_REQUEST };
+ 	int32_t res, buff_len;
+-	uint32_t addr_len;
++	uint32_t addr_len, request_time, elapsed;
+ 	int8_t i = 12;
+ 	fd_set wait_sockets;
+ 
+ 
+ 	addr_len = sizeof(struct sockaddr_in);
+-	memset(&buff, 0, sizeof(buff));
+ 
+ 
+ 	while ((!is_aborted()) && (curr_gateway != NULL) && (i > 0)) {
+ 
+-		buff[0] = TUNNEL_IP_REQUEST;
+-
+-		if (sendto(udp_sock, buff, sizeof(buff), 0, (struct sockaddr *)gw_addr, sizeof(struct sockaddr_in)) < 0) {
++		if (sendto(udp_sock, request, sizeof(request), 0, (struct sockaddr *)gw_addr, sizeof(struct sockaddr_in)) < 0) {
+ 			debug_output(0, "Error - can't send ip request to gateway: %s \n", strerror(errno));
+ 			goto next_try;
+ 		}
+ 
++		request_time = get_time_msec();
++
++wait_for_answer:
++		elapsed = get_time_msec() - request_time;
++
++		if (elapsed >= 250)
++			goto next_try;
++
+ 		tv.tv_sec = 0;
+-		tv.tv_usec = 250000;
++		tv.tv_usec = (250 - elapsed) * 1000;
+ 
+ 		FD_ZERO(&wait_sockets);
+ 		FD_SET(udp_sock, &wait_sockets);
+@@ -137,10 +142,9 @@ static int8_t get_tun_ip(struct sockaddr
+ 			goto next_try;
+ 		}
+ 
+-		if (buff_len < 4) {
+-			debug_output(0, "Error - can't receive ip request: packet size is %i < 4 \n", buff_len);
+-			goto next_try;
+-		}
++		/* traffic of the last tunnel, the answer can still come */
++		if ((buff_len < 5) || (buff[0] != TUNNEL_IP_REQUEST))
++			goto wait_for_answer;
+ 
+ 		/* a gateway with multiple interfaces breaks here */
+ 		/* if (sender_addr.sin_addr.s_addr != gw_addr->sin_addr.s_addr) {

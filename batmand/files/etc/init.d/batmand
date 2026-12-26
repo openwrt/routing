@@ -2,27 +2,155 @@
 START=90
 USE_PROCD=1
 
+STATE_DIR=/var/run/batmand
+
+# Writes a message to the log, but only once until the service is stopped.
+log_once() {
+	grep -qsxF "$2" "$STATE_DIR/.messages" && return
+
+	echo "$2" >> "$STATE_DIR/.messages"
+	logger -t batmand -p "daemon.$1" "$2"
+}
+
+# Sets earliest and latest to the second after the boot in which the network
+# with this device and address came up. netifd only tells for how many seconds
+# it is up, so they differ when a second passes before the answer is there,
+# for example on a busy router. They stay empty if netifd does not tell it.
+up_since() {
+	local uptime
+	local before
+	local now
+
+	read -r before _ < /proc/uptime
+	uptime="$(ubus call network.interface dump | jsonfilter -l 1 -e "@.interface[@.l3_device='$1' && @['ipv4-address'][@.address='$2']].uptime")"
+	read -r now _ < /proc/uptime
+	[ -n "$uptime" ] || return
+
+	earliest=$((${before%.*} - uptime))
+	latest=$((${now%.*} - uptime))
+}
+
+# Prints the index and the IPv4 address of a device. A device that is down can
+# still have an address, but it is of no use then.
+get_address() {
+	[ -n "$(ip link show dev "${1%%:*}" up 2>/dev/null)" ] || return
+	ip -4 -o addr show dev "${1%%:*}" label "$1" 2>/dev/null
+}
+
+# Sets device to the device with this name, or to the device of the network
+# with this name if there is no such device with an IPv4 address. Its index
+# and address are saved in a file, and procd restarts the daemon when this
+# file has changed.
+get_device() {
+	local name="$1"
+	local network_device
+	local addr
+	local ip
+	local now
+	local earliest
+	local latest
+	local old_since
+	local old
+
+	network_get_device network_device "$name"
+	for device in "$name" "${network_device:-$name}"; do
+		addr="$(get_address "$device")"
+		[ -z "$addr" ] || break
+	done
+	[ -n "$addr" ] || return 1
+	addr="${addr%% scope *}"
+
+	# The routes behind an interface are gone when it goes down and comes
+	# back, so also save when its network came up. If this is not known,
+	# the network came up before now.
+	ip="${addr#* inet }"
+	up_since "${device%%:*}" "${ip%%[/ ]*}"
+	[ -e "$STATE_DIR/$name" ] && read -r old_since old < "$STATE_DIR/$name"
+	[ "$old" = "$device $addr" ] && [ "${earliest:-0}" -le "$old_since" ] && return
+
+	read -r now _ < /proc/uptime
+	echo "${latest:-${now%.*}} $device $addr" > "$STATE_DIR/$name"
+}
+
 batmand_start() {
 	local config="$1"
-	local batman_args
+	local enabled
 	local interface
 	local hnas
+	local hna
 	local gateway_class
 	local originator_interval
 	local preferred_gateway
 	local routing_class
 	local visualisation_srv
-	local local policy_routing_script
+	local policy_routing_script
 	local disable_client_nat
 	local disable_aggregation
+	local name
+	local device
+	local old_device
+	local up
+	local first
+	local others
+	local files
 
-	[ "$config" = "general" ] || return 1
-
-	config_get interface "$config" interface
-	if [ "$interface" = "" ]; then
-		echo $1 Error, you must specify at least a network interface
+	if [ "$config" != "general" ]; then
+		log_once warn "Section $config is ignored, only the section general is used"
 		return 1
 	fi
+
+	config_get_bool enabled "$config" enabled 1
+	[ "$enabled" -eq 1 ] || return 0
+
+	config_get interface "$config" interface
+	if [ -z "$interface" ]; then
+		log_once err "Section $config has no interface"
+		return 1
+	fi
+
+	for name in $interface; do
+		interfaces="$interfaces $name"
+
+		up=1
+		get_device "$name" || up=0
+
+		# an interface that goes down keeps its last device, so that the
+		# routes over the other interfaces are not interrupted. When this
+		# device has an address, another network uses it now, so forget it.
+		if [ "$up" -eq 0 ] && [ -e "$STATE_DIR/$name" ]; then
+			read -r _ old_device _ < "$STATE_DIR/$name"
+			if [ -z "$(get_address "$old_device")" ]; then
+				device="$old_device"
+			else
+				# or it came back just now, so ask netifd again
+				network_flush_cache
+				if get_device "$name"; then
+					up=1
+				else
+					rm "$STATE_DIR/$name"
+				fi
+			fi
+		fi
+
+		# a device name has up to 15 characters, batmand exits with more
+		if [ "${#device}" -gt 15 ]; then
+			log_once warn "Interface $name has no IPv4 address and is not used"
+			continue
+		fi
+
+		# a network and its device can both be in the config
+		case " $first$others " in *" $device "*) continue ;; esac
+
+		# the first interface gives the node its address, so take one
+		# that has an address
+		if [ "$up" -eq 1 ] && [ -z "$first" ]; then
+			first="$device"
+		else
+			others="$others $device"
+		fi
+		files="$files $STATE_DIR/$name"
+	done
+	[ -n "$files" ] || return 1
 
 	config_get hnas "$config" hna
 	config_get gateway_class "$config" gateway_class
@@ -31,61 +159,85 @@ batmand_start() {
 	config_get routing_class "$config" routing_class
 	config_get visualisation_srv "$config" visualisation_srv
 	config_get policy_routing_script "$config" policy_routing_script
-	config_get disable_client_nat "$config" disable_client_nat
-	config_get disable_aggregation "$config" disable_aggregation
+	config_get_bool disable_client_nat "$config" disable_client_nat 0
+	config_get_bool disable_aggregation "$config" disable_aggregation 0
 
-	batman_args=""
+	# batmand needs the iptables tool to add its NAT rules
+	if [ "${routing_class:-0}" != "0" ] || [ -n "$preferred_gateway" ]; then
+		if [ "$disable_client_nat" -eq 0 ] && ! command -v iptables > /dev/null; then
+			log_once warn "iptables is not installed, so batmand cannot add NAT for the tunnel to the gateway"
+		fi
+	fi
+
+	procd_open_instance "$config"
+	procd_set_param command /usr/sbin/batmand --no-detach
 
 	for hna in $hnas; do
-		batman_args=${batman_args}'-a '$hna' '
+		procd_append_param command -a "$hna"
 	done
 
-	if [ $gateway_class ]; then
-		batman_args=${batman_args}'-g '$gateway_class' '
-	fi
+	[ -n "$gateway_class" ] && procd_append_param command -g "$gateway_class"
+	[ -n "$originator_interval" ] && procd_append_param command -o "$originator_interval"
+	[ -n "$preferred_gateway" ] && procd_append_param command -p "$preferred_gateway"
+	[ -n "$routing_class" ] && procd_append_param command -r "$routing_class"
+	[ -n "$visualisation_srv" ] && procd_append_param command -s "$visualisation_srv"
+	[ -n "$policy_routing_script" ] && procd_append_param command --policy-routing-script "$policy_routing_script"
+	[ "$disable_client_nat" -eq 1 ] && procd_append_param command --disable-client-nat
+	[ "$disable_aggregation" -eq 1 ] && procd_append_param command --disable-aggregation
 
-	if [ $originator_interval ]; then
-		batman_args=${batman_args}'-o '$originator_interval' '
-	fi
-
-	if [ $preferred_gateway ]; then
-		batman_args=${batman_args}'-p '$preferred_gateway' '
-	fi
-
-	if [ $routing_class ]; then
-		batman_args=${batman_args}'-r '$routing_class' '
-	fi
-
-	if [ $visualisation_srv ]; then
-		batman_args=${batman_args}'-s '$visualisation_srv' '
-	fi
-
-	if [ $policy_routing_script ]; then
-		batman_args=${batman_args}'--policy-routing-script '$policy_routing_script' '
-	fi
-
-	if [ $disable_client_nat ]; then
-		batman_args=${batman_args}'--disable-client-nat '
-	fi
-
-	if [ $disable_aggregation ]; then
-		batman_args=${batman_args}'--disable-aggregation '
-	fi
-
-	procd_open_instance "${config}"
-	procd_set_param command /usr/sbin/batmand
-	procd_append_param command --no-detach
-	procd_append_param command ${batman_args}
-	procd_append_param command ${interface}
-	procd_set_param netdev ${interface}
+	procd_append_param command $first $others
+	procd_set_param file $files
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
 	procd_close_instance
 }
 
 start_service() {
+	local interfaces
+	local file
+
+	. /lib/functions/network.sh
+
+	mkdir -p "$STATE_DIR"
+
 	config_load "batmand"
 	config_foreach batmand_start batmand
+
+	# without an interface, or when it is not enabled, nothing is started
+	if [ -z "$interfaces" ]; then
+		rm -rf "$STATE_DIR"
+		return
+	fi
+
+	# forget interfaces that are not in the config anymore
+	for file in "$STATE_DIR"/*; do
+		case " $interfaces " in
+		*" ${file##*/} "*) ;;
+		*) rm -f "$file" ;;
+		esac
+	done
+}
+
+stop_service() {
+	rm -rf "$STATE_DIR"
+}
+
+reload_service() {
+	# procd runs the delayed reload for an interface even when the service
+	# was stopped meanwhile
+	[ "$1" = "interface" ] && [ ! -d "$STATE_DIR" ] && return 0
+
+	start
 }
 
 service_triggers() {
 	procd_add_reload_trigger "batmand"
+
+	# start_service has removed it if there is no interface
+	[ -d "$STATE_DIR" ] || return 0
+
+	procd_open_trigger
+	procd_add_raw_trigger "interface.*" 1000 /etc/init.d/batmand reload interface
+	procd_close_trigger
 }

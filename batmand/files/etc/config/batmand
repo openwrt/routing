@@ -1,5 +1,7 @@
 config batmand general
-	option interface		ath0
+	option enabled		'0'
+	# networks like mesh or devices like mesh0, separated by spaces
+	option interface
 	option hna
 	option gateway_class
 	option originator_interval

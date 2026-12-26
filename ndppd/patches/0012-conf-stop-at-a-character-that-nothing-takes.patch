@@ -1,0 +1,40 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:27:58 +0100
+Subject: [PATCH] conf: stop at a character that nothing takes
+
+A character outside of ASCII that is not in a comment or in quotes was
+never consumed, so the parser stayed at it and filled the memory
+with empty entries.
+
+This is not upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/conf.cc | 8 ++++++++
+ 1 file changed, 8 insertions(+)
+
+--- a/src/conf.cc
++++ b/src/conf.cc
+@@ -145,6 +145,8 @@ bool conf::parse_block(const char** str)
+             return true;
+         }
+ 
++        const char* start = p;
++
+         while (isalnum(*p) || (*p == '_') || (*p == '-')) {
+             ss << *p++;
+         }
+@@ -163,6 +165,12 @@ bool conf::parse_block(const char** str)
+         } else {
+             return false;
+         }
++
++        // Nothing above takes this character, so it would stay here forever
++        if (p == start) {
++            logger::error() << logger::format("Unexpected character 0x%02x", (unsigned char)*p);
++            return false;
++        }
+     }
+ 
+     *str = p;

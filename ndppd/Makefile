@@ -9,7 +9,7 @@ include $(TOPDIR)/rules.mk
 
 PKG_NAME:=ndppd
 PKG_VERSION:=0.2.6
-PKG_RELEASE:=1
+PKG_RELEASE:=2
 
 # Latest release
 PKG_SOURCE_URL:=https://codeload.github.com/DanielAdolfsson/ndppd/tar.gz/$(PKG_VERSION)?
@@ -48,6 +48,15 @@ define Package/ndppd/conffiles
 /etc/ndppd.conf
 endef
 
+define Package/ndppd/preinst
+#!/bin/sh
+# Before 0.2.6-r2 the daemon ran in the background without procd, and an
+# upgrade would leave it there next to the new one.
+[ -z "$${IPKG_INSTROOT}" ] && [ "$${PKG_UPGRADE}" = 1 ] || exit 0
+grep -q USE_PROCD /etc/init.d/ndppd || /etc/init.d/ndppd stop
+exit 0
+endef
+
 define Build/Compile
 	$(MAKE) -C $(PKG_BUILD_DIR) \
 		CXX="$(TARGET_CXX)" \
@@ -62,7 +71,7 @@ define Package/ndppd/install
 	$(INSTALL_BIN) $(PKG_BUILD_DIR)/ndppd $(1)/usr/sbin/
 	$(INSTALL_DIR) $(1)/etc/init.d
 	$(INSTALL_BIN) ./files/ndppd.init $(1)/etc/init.d/ndppd
-	$(INSTALL_CONF) $(PKG_BUILD_DIR)/ndppd.conf-dist $(1)/etc/ndppd.conf
+	$(INSTALL_CONF) ./files/ndppd.conf $(1)/etc/ndppd.conf
 endef
 
 $(eval $(call BuildPackage,ndppd))

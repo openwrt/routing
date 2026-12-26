@@ -1,0 +1,23 @@
+From cc388362903e18b8e995da5bdb963db5c82c3b60 Mon Sep 17 00:00:00 2001
+From: Daniel Adolfsson <daniel@ashen.se>
+Date: Thu, 15 Oct 2026 14:35:00 +0200
+Subject: [PATCH] Guard the null daughter interface in handle_reverse_advert
+
+Rules with 'static' or 'auto' have no daughter interface, and using it
+threw an exception that ended the daemon.
+
+https://github.com/DanielAdolfsson/ndppd/commit/cc388362903e18b8e995da5bdb963db5c82c3b60
+---
+ src/iface.cc | 1 +
+ 1 file changed, 1 insertion(+)
+
+--- a/src/iface.cc
++++ b/src/iface.cc
+@@ -565,6 +565,7 @@ void iface::handle_reverse_advert(const
+             ptr<rule> ru = *it;
+ 
+             if (ru->addr() == saddr &&
++                ru->daughter() &&
+                 ru->daughter()->name() == ifname)
+             {
+                 logger::debug() << " - generating artifical advertisement: " << ifname;

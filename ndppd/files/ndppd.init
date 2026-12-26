@@ -2,15 +2,119 @@
 # Copyright (C) 2007-2011 OpenWrt.org
 
 START=90
+USE_PROCD=1
 
-SERVICE_USE_PID=1
-SERVICE_PID_FILE=/var/run/ndppd.pid
+CONF=/etc/ndppd.conf
+# exists until the service is stopped
+STARTED=/var/run/ndppd.started
 
-start() {
-	mkdir -p /var/run
-	service_start /usr/sbin/ndppd -p $SERVICE_PID_FILE -d
+# Print the network devices that the config file names. This takes the same
+# steps as conf::skip(), conf::parse_block() and conf::parse() in the daemon.
+ndppd_devices() {
+	awk '
+		function cut(n,    s) {
+			s = substr(conf, 1, n)
+			conf = substr(conf, n + 1)
+			return s
+		}
+		function skip(blank,    n) {
+			while (1) {
+				if (match(conf, "^" blank "+"))
+					cut(RLENGTH)
+				else if (conf ~ "^(#|//)")
+					cut(index(conf, "\n") - 1)
+				else if (conf ~ "^/[*]")
+					cut((n = index(substr(conf, 2), "*/")) ? n + 2 : length(conf))
+				else
+					return
+			}
+		}
+		{ conf = conf $0 "\n" }
+		END {
+			while (1) {
+				skip("[ \t\r\v\f\n]")
+				if (conf ~ "^}") {
+					if (!depth--)
+						exit
+					cut(1)
+					continue
+				}
+
+				rest = length(conf)
+				match(conf, "^[A-Za-z0-9_-]*")
+				key = cut(RLENGTH)
+				skip("[ \t\r\v\f]")
+				if (conf ~ "^=") {
+					cut(1)
+					skip("[ \t\r\v\f]")
+				}
+
+				quote = substr(conf, 1, 1)
+				if (quote == "\"" || quote == "\047") {
+					cut(1)
+					match(conf, "[" quote "\n]")
+					value = cut(RSTART - 1)
+					if (conf ~ "^" quote)
+						cut(1)
+				} else {
+					# all visible characters except braces
+					match(conf, "^[!-z|~]*")
+					value = cut(RLENGTH)
+				}
+
+				if (key == "proxy" && !depth ||
+				    key == "iface" && depth == 2 && path[1] == "proxy" && path[2] == "rule")
+					print value
+
+				skip("[ \t\r\v\f]")
+				if (conf ~ "^[{]") {
+					cut(1)
+					path[++depth] = key
+				}
+
+				# the end, or something that the daemon refuses
+				if (length(conf) == rest)
+					exit
+			}
+		}
+	' "$CONF" | sort -u
 }
 
-stop() {
-	service_stop /usr/sbin/ndppd
+start_service() {
+	local devices="$(ndppd_devices)"
+
+	touch "$STARTED"
+
+	[ -n "$devices" ] || {
+		# this reaches the log at boot, but not at every interface event
+		echo "no proxy in $CONF, not started" >&2
+		return 0
+	}
+
+	# ndppd leaves out a device that is missing. procd starts it again when
+	# the device is there, or when it has another index.
+	procd_open_instance
+	procd_set_param command /usr/sbin/ndppd
+	procd_set_param file "$CONF"
+	procd_set_param netdev $devices
+	procd_set_param respawn
+	procd_set_param stdout 1
+	procd_set_param stderr 1
+	procd_close_instance
+}
+
+stop_service() {
+	rm -f "$STARTED"
+}
+
+reload_service() {
+	# procd runs a delayed reload even when the service was stopped meanwhile
+	[ -e "$STARTED" ] || return 0
+
+	start
+}
+
+service_triggers() {
+	# when an interface comes up, its device can be back or have a new index
+	procd_add_raw_trigger "interface.*" 2000 /etc/init.d/ndppd reload
 }

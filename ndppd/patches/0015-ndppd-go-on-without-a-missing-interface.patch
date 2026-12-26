@@ -1,0 +1,67 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Fri, 25 Dec 2026 03:00:00 +0100
+Subject: [PATCH] ndppd: go on without a missing interface
+
+A single interface that was missing at the start ended the daemon, so all
+other networks lost their proxy as well. Leave out only the proxy or the
+rule that needs this interface and write it to the log. If all of them are
+missing, the daemon waits and does nothing.
+
+It does not look for the interface later. Start the daemon again when the
+interface appears.
+
+This is not upstream.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/iface.h  | 5 +++--
+ src/ndppd.cc | 9 +++++++--
+ 2 files changed, 10 insertions(+), 4 deletions(-)
+
+--- a/src/iface.h
++++ b/src/iface.h
+@@ -40,6 +40,9 @@ public:
+ 
+     static ptr<iface> open_pfd(const std::string& name, bool promiscuous);
+ 
++    // Forgets the interfaces that nothing uses anymore.
++    static void cleanup();
++
+     static int poll_all();
+ 
+     ssize_t read(int fd, struct sockaddr* saddr, ssize_t saddr_size, uint8_t* msg, size_t size);
+@@ -91,8 +94,6 @@ private:
+     // Updates the array above.
+     static void fixup_pollfds();
+ 
+-    static void cleanup();
+-
+     // Weak pointer so this object can reference itself.
+     weak_ptr<iface> _ptr;
+ 
+--- a/src/ndppd.cc
++++ b/src/ndppd.cc
+@@ -168,7 +168,10 @@ static bool configure(ptr<conf>& cf)
+ 
+         ptr<proxy> pr = proxy::open(*pr_cf, promiscuous);
+         if (!pr || pr.is_null() == true) {
+-            return false;
++            // The other proxies still work without this interface
++            logger::error() << "Leaving out the proxy on '" << pr_cf->as_str() << "'";
++            iface::cleanup();
++            continue;
+         }
+ 
+         if (!(x_cf = pr_cf->find("router")))
+@@ -225,7 +228,9 @@ static bool configure(ptr<conf>& cf)
+             {
+                 ptr<iface> ifa = iface::open_ifd(*x_cf);
+                 if (!ifa || ifa.is_null() == true) {
+-                    return false;
++                    logger::error() << "Leaving out the rule " << addr
++                                    << " on '" << pr_cf->as_str() << "'";
++                    continue;
+                 }
+                 
+                 ifa->add_parent(pr);

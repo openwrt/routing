@@ -1,0 +1,33 @@
+From b366dd4165c40325b476a013e3edeb68bfc89e48 Mon Sep 17 00:00:00 2001
+From: Yihong Wu <contact@domosekai.com>
+Date: Wed, 1 Jun 2022 17:55:57 +0900
+Subject: [PATCH] Fix autowire when session recovered from INVALID
+
+https://github.com/DanielAdolfsson/ndppd/commit/b366dd4165c40325b476a013e3edeb68bfc89e48
+---
+ src/proxy.cc   | 2 +-
+ src/session.cc | 2 +-
+ 2 files changed, 2 insertions(+), 2 deletions(-)
+
+--- a/src/proxy.cc
++++ b/src/proxy.cc
+@@ -182,7 +182,7 @@ void proxy::handle_stateless_advert(cons
+     ptr<session> se = find_or_create_session(taddr);
+     if (!se) return;
+     
+-    if (_autowire == true && se->status() == session::WAITING) {
++    if (_autowire == true && (se->status() == session::WAITING || se->status() == session::INVALID)) {
+         se->handle_auto_wire(saddr, ifname, use_via);
+     }
+ }
+--- a/src/session.cc
++++ b/src/session.cc
+@@ -286,7 +286,7 @@ void session::handle_auto_unwire(const s
+ 
+ void session::handle_advert(const address& saddr, const std::string& ifname, bool use_via)
+ {
+-    if (_autowire == true && _status == WAITING) {
++    if (_autowire == true && (_status == WAITING || _status == INVALID)) {
+         handle_auto_wire(saddr, ifname, use_via);
+     }
+     

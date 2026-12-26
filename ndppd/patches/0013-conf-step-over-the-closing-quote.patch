@@ -1,0 +1,30 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 00:27:58 +0100
+Subject: [PATCH] conf: step over the closing quote
+
+The parser stopped at the closing quote and did not see the block that
+follows a quoted name.
+
+This is not upstream yet.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+ src/conf.cc | 5 ++++-
+ 1 file changed, 4 insertions(+), 1 deletion(-)
+
+--- a/src/conf.cc
++++ b/src/conf.cc
+@@ -185,8 +185,11 @@ bool conf::parse(const char** str)
+     p = skip(p, false);
+ 
+     if ((*p == '\'') || (*p == '"')) {
+-        for (char e = *p++; *p && (*p != e) && (*p != '\n'); p++)
++        char e = *p++;
++        for (; *p && (*p != e) && (*p != '\n'); p++)
+             ss << *p;
++        if (*p == e)
++            p++;
+         p = skip(p, false);
+     } else {
+         while (*p && isgraph(*p) && (*p != '{') && (*p != '}')) {

@@ -119,10 +119,16 @@ batmand_start() {
 		# device has an address, another network uses it now, so forget it.
 		if [ "$up" -eq 0 ] && [ -e "$STATE_DIR/$name" ]; then
 			read -r _ old_device _ < "$STATE_DIR/$name"
-			if [ -n "$(get_address "$old_device")" ]; then
-				rm "$STATE_DIR/$name"
-			else
+			if [ -z "$(get_address "$old_device")" ]; then
 				device="$old_device"
+			else
+				# or it came back just now, so ask netifd again
+				network_flush_cache
+				if get_device "$name"; then
+					up=1
+				else
+					rm "$STATE_DIR/$name"
+				fi
 			fi
 		fi
 

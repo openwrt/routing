@@ -30,8 +30,10 @@ up_since() {
 	latest=$((${now%.*} - uptime))
 }
 
-# Prints the index and the IPv4 address of a device.
+# Prints the index and the IPv4 address of a device. A device that is down can
+# still have an address, but it is of no use then.
 get_address() {
+	[ -n "$(ip link show dev "${1%%:*}" up 2>/dev/null)" ] || return
 	ip -4 -o addr show dev "${1%%:*}" label "$1" 2>/dev/null
 }
 

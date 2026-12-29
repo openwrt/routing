@@ -1,0 +1,27 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Tue, 29 Dec 2026 14:20:00 +0100
+Subject: [PATCH] cnacl: use poly1305 in C on i386 without SSE2
+
+The assembler version contains the absolute addresses of its constants. In
+a position independent program the loader has to write them into the code
+first. musl does not make the code of the main program writable for that,
+so cjdroute crashed before main().
+
+The C version is also used on ARM without NEON and on PowerPC.
+
+Not upstream, cjdns dropped this library in version 21.2.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+--- a/node_build/dependencies/cnacl/node_build/plans/x86_plan.json
++++ b/node_build/dependencies/cnacl/node_build/plans/x86_plan.json
+@@ -43,7 +43,7 @@
+     [
+       "crypto_onetimeauth",
+       "poly1305",
+-      "x86"
++      "donna"
+     ],
+     [
+       "crypto_stream",

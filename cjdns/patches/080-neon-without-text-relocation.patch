@@ -1,0 +1,25 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Josef Schlehofer <pepe.schlehofer@gmail.com>
+Date: Thu, 24 Dec 2026 02:10:00 +0100
+Subject: [PATCH] cnacl: load the address of sigma relative to the code
+
+The NEON version of salsa20 contained the absolute address of a constant.
+In a position independent program the loader has to write that address into
+the code first. musl does not make the code of the main program writable
+for that, so cjdroute crashed before main().
+
+Not upstream, cjdns dropped this library in version 21.2.
+
+Signed-off-by: Josef Schlehofer <pepe.schlehofer@gmail.com>
+---
+--- a/node_build/dependencies/cnacl/crypto_stream/salsa20/armneon6/xor.s
++++ b/node_build/dependencies/cnacl/crypto_stream/salsa20/armneon6/xor.s
+@@ -451,7 +451,7 @@ ldr r0,[r12,#64]
+ # qhasm: 						i = sigma
+ # asm 1: ldr >i=int32#4,=sigma
+ # asm 2: ldr >i=r3,=sigma
+-ldr r3,=sigma
++adr r3,sigma
+ 
+ # qhasm: 2x n2n3n3n2 = 0xff
+ # asm 1: vmov.i64 >n2n3n3n2=reg128#4,#0xff

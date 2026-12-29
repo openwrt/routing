@@ -1,11 +1,22 @@
+From 20122611a5a3983dd4c67146f430533f1c61346e Mon Sep 17 00:00:00 2001
+From: William Fleurant <meshnet@protonmail.com>
+Date: Sat, 18 Jun 2022 21:03:07 +0200
+Subject: [PATCH] node_build: find python2 first, and build gyp for python3.10
+
+https://github.com/cjdelisle/cjdns/commit/20122611a5a3983dd4c67146f430533f1c61346e
+
+Only the part for FindPython.js. The part for gyp needs the six module,
+040-gyp-python_310.patch does it without one.
+---
 --- a/node_build/FindPython.js
 +++ b/node_build/FindPython.js
-@@ -23,7 +23,7 @@ var Fs = require('fs');
+@@ -23,7 +23,8 @@ var Fs = require('fs');
  // de-prioritize because the testing script accepts ANY python3 version
  // (as of this writing, we don't know what python3 versions actually work)
  // whereas we know that python2.7 is the only working python2 version.
 -var PYTHONS = ["python3.7", "python3", "python2.7", "python2", "python"];
-+var PYTHONS = ["python2", "python2.7", "python3.7", "python3.8", "python3.9", "python3"]
++var PYTHONS = ["python2", "python2.7", "python3.7", "python3.8",
++               "python3.9", "python3", "python"];
  
  var SCRIPT = [
      'import sys',
